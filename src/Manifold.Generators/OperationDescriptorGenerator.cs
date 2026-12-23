@@ -337,7 +337,8 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
                 GetNamedString(optionAttribute, "Description"),
                 aliases,
                 cliName,
-                mcpName));
+                mcpName,
+                isEnum: IsEnumType(parameterSymbol.Type)));
         }
 
         return ParameterAnalysisResult.FromCandidate(new ParameterCandidate(
@@ -349,7 +350,15 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
             GetNamedString(argumentAttribute!, "Description"),
             aliases,
             cliName,
-            mcpName));
+            mcpName,
+            isEnum: IsEnumType(parameterSymbol.Type)));
+    }
+
+    private static bool IsEnumType(ITypeSymbol type)
+    {
+        return type.TypeKind == TypeKind.Enum ||
+               type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable &&
+               nullable.TypeArguments[0].TypeKind == TypeKind.Enum;
     }
 
     private static ParameterAnalysisResult CreatePropertyCandidate(
@@ -395,7 +404,8 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
                 aliases,
                 cliName,
                 mcpName,
-                propertySymbol.Name));
+                propertySymbol.Name,
+                IsEnumType(propertySymbol.Type)));
         }
 
         return ParameterAnalysisResult.FromCandidate(new ParameterCandidate(
@@ -408,7 +418,8 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
             aliases,
             cliName,
             mcpName,
-            propertySymbol.Name));
+            propertySymbol.Name,
+            IsEnumType(propertySymbol.Type)));
     }
 
     private static OperationVisibilityCandidate GetVisibility(bool hasCliOnly, bool hasMcpOnly)
@@ -653,9 +664,11 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         if (compilation.GetTypeByMetadataName("Manifold.Cli.ICliInvoker") is not null &&
             compilation.GetTypeByMetadataName("Manifold.Cli.CliInvocationResult") is not null)
         {
+            // The analyzer can be upgraded independently of either runtime.
+            bool supportsSpanBinding = compilation.GetTypeByMetadataName("Manifold.Cli.IGeneratedCliInvoker") is not null;
             context.AddSource(
                 "GeneratedCliInvoker.g.cs",
-                SourceText.From(GenerateCliInvokerSource(operations), Encoding.UTF8));
+                SourceText.From(GenerateCliInvokerSource(operations, supportsSpanBinding), Encoding.UTF8));
         }
 
         if (compilation.GetTypeByMetadataName("Manifold.Mcp.McpBinding") is not null &&
@@ -681,9 +694,10 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
             compilation.GetTypeByMetadataName("Manifold.Mcp.FastMcpInvocationResult") is not null &&
             compilation.GetTypeByMetadataName("Manifold.OperationInvocationResult") is not null)
         {
+            bool supportsUtf8 = compilation.GetTypeByMetadataName("Manifold.Mcp.McpUtf8Arguments") is not null;
             context.AddSource(
                 "GeneratedMcpInvoker.g.cs",
-                SourceText.From(GenerateMcpInvokerSource(operations), Encoding.UTF8));
+                SourceText.From(GenerateMcpInvokerSource(operations, supportsUtf8), Encoding.UTF8));
         }
     }
 
@@ -707,20 +721,36 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         builder.AppendLine();
         builder.AppendLine("    public static bool TryFind(string operationId, out global::Manifold.OperationDescriptor? descriptor)");
         builder.AppendLine("    {");
-        builder.AppendLine("        foreach (global::Manifold.OperationDescriptor operation in operations)");
-        builder.AppendLine("        {");
-        builder.AppendLine("            if (global::System.String.Equals(operation.OperationId, operationId, global::System.StringComparison.Ordinal))");
-        builder.AppendLine("            {");
-        builder.AppendLine("                descriptor = operation;");
-        builder.AppendLine("                return true;");
-        builder.AppendLine("            }");
-        builder.AppendLine("        }");
-        builder.AppendLine();
+        AppendDescriptorLookup(builder, operations.Select(static operation => operation.OperationId), "operationId", "operations");
         builder.AppendLine("        descriptor = null;");
         builder.AppendLine("        return false;");
         builder.AppendLine("    }");
         builder.AppendLine("}");
         return builder.ToString();
+    }
+
+    private static void AppendDescriptorLookup(
+        StringBuilder builder, IEnumerable<string> names, string argument, string array)
+    {
+        builder.Append("        switch (").Append(argument).AppendLine(")");
+        builder.AppendLine("        {");
+        HashSet<string> seen = new(StringComparer.Ordinal);
+        int index = 0;
+        foreach (string name in names)
+        {
+            if (!seen.Add(name))
+            {
+                index++;
+                continue;
+            }
+
+            builder.Append("            case ").Append(ToLiteral(name)).AppendLine(":");
+            builder.Append("                descriptor = ").Append(array).Append('[')
+                .Append(index.ToString(CultureInfo.InvariantCulture)).AppendLine("];");
+            builder.AppendLine("                return true;");
+            index++;
+        }
+        builder.AppendLine("        }");
     }
 
     private static string GenerateOperationInvokerSource(IReadOnlyList<OperationCandidate> operations)
@@ -766,137 +796,24 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         return builder.ToString();
     }
 
-    private static string GenerateCliInvokerSource(IReadOnlyList<OperationCandidate> operations)
+    private static string GenerateCliInvokerSource(IReadOnlyList<OperationCandidate> operations, bool supportsSpanBinding)
     {
         StringBuilder builder = new();
         builder.AppendLine("// <auto-generated/>");
         builder.AppendLine("#nullable enable");
         builder.AppendLine("namespace Manifold.Generated;");
         builder.AppendLine();
-        builder.AppendLine("public sealed class GeneratedCliInvoker : global::Manifold.Cli.ICliInvoker, global::Manifold.Cli.IFastSyncCliInvoker, global::Manifold.Cli.IFastCliInvoker");
+        builder.AppendLine(supportsSpanBinding
+            ? "public sealed class GeneratedCliInvoker : global::Manifold.Cli.IGeneratedCliInvoker"
+            : "public sealed class GeneratedCliInvoker : global::Manifold.Cli.ICliInvoker, global::Manifold.Cli.IFastSyncCliInvoker, global::Manifold.Cli.IFastCliInvoker");
         builder.AppendLine("{");
-        builder.AppendLine("    public bool TryInvokeFastSync(");
-        builder.AppendLine("        string[] commandTokens,");
-        builder.AppendLine("        global::System.IServiceProvider? services,");
-        builder.AppendLine("        global::System.Threading.CancellationToken cancellationToken,");
-        builder.AppendLine("        out global::Manifold.Cli.FastCliInvocationResult invocation)");
-        builder.AppendLine("    {");
-        foreach ((OperationCandidate operation, ImmutableArray<string> commandPath) in operations
-                     .Where(static operation =>
-                         operation.Visibility is not OperationVisibilityCandidate.McpOnly &&
-                         CanUseFastSyncCliInvoker(operation))
-                     .SelectMany(static operation => GetCliCommandPaths(operation).Select(commandPath => (operation, commandPath)))
-                     .OrderByDescending(static candidate => candidate.commandPath.Length)
-                     .ThenBy(static candidate => candidate.operation.OperationId, StringComparer.Ordinal))
-        {
-            builder.Append("        if (commandTokens.Length >= ")
-                .Append(commandPath.Length.ToString(CultureInfo.InvariantCulture))
-                .AppendLine(")");
-            builder.AppendLine("        {");
-            builder.Append("            if (");
-            for (int index = 0; index < commandPath.Length; index++)
-            {
-                if (index > 0)
-                    builder.AppendLine().Append("                && ");
-
-                builder.Append('(')
-                    .Append("commandTokens[")
-                    .Append(index.ToString(CultureInfo.InvariantCulture))
-                    .Append("] == ")
-                    .Append(ToLiteral(commandPath[index]))
-                    .Append(" || global::System.String.Equals(commandTokens[")
-                    .Append(index.ToString(CultureInfo.InvariantCulture))
-                    .Append("], ")
-                    .Append(ToLiteral(commandPath[index]))
-                    .Append(", global::System.StringComparison.OrdinalIgnoreCase))");
-            }
-
-            builder.AppendLine(")");
-            builder.AppendLine("            {");
-            builder.Append("                if (global::Manifold.Cli.CliBinding.ContainsReservedGlobalFlag(commandTokens, ")
-                .Append(commandPath.Length.ToString(CultureInfo.InvariantCulture))
-                .AppendLine("))");
-            builder.AppendLine("                {");
-            builder.AppendLine("                    invocation = default;");
-            builder.AppendLine("                    return false;");
-            builder.AppendLine("                }");
-            builder.AppendLine();
-            builder.Append("                invocation = Invoke")
-                .Append(GetOperationMethodBaseName(operation.OperationId))
-                .Append("FastSync(commandTokens, ")
-                .Append(commandPath.Length.ToString(CultureInfo.InvariantCulture))
-                .AppendLine(", services, cancellationToken);");
-            builder.AppendLine("                return true;");
-            builder.AppendLine("            }");
-            builder.AppendLine("        }");
-        }
-
+        if (supportsSpanBinding)
+            builder.AppendLine("    global::System.Collections.Generic.IReadOnlyList<global::Manifold.OperationDescriptor> global::Manifold.Cli.IGeneratedCliInvoker.Operations => GeneratedOperationRegistry.Operations;");
         builder.AppendLine();
-        builder.AppendLine("        invocation = default;");
-        builder.AppendLine("        return false;");
-        builder.AppendLine("    }");
-        builder.AppendLine();
-        builder.AppendLine("    public bool TryInvokeFast(");
-        builder.AppendLine("        string[] commandTokens,");
-        builder.AppendLine("        global::System.IServiceProvider? services,");
-        builder.AppendLine("        global::System.Threading.CancellationToken cancellationToken,");
-        builder.AppendLine("        out global::System.Threading.Tasks.ValueTask<global::Manifold.Cli.FastCliInvocationResult> invocation)");
-        builder.AppendLine("    {");
-        foreach ((OperationCandidate operation, ImmutableArray<string> commandPath) in operations
-                     .Where(static operation =>
-                         operation.Visibility is not OperationVisibilityCandidate.McpOnly &&
-                         CanUseFastCliInvoker(operation))
-                     .SelectMany(static operation => GetCliCommandPaths(operation).Select(commandPath => (operation, commandPath)))
-                     .OrderByDescending(static candidate => candidate.commandPath.Length)
-                     .ThenBy(static candidate => candidate.operation.OperationId, StringComparer.Ordinal))
-        {
-            builder.Append("        if (commandTokens.Length >= ")
-                .Append(commandPath.Length.ToString(CultureInfo.InvariantCulture))
-                .AppendLine(")");
-            builder.AppendLine("        {");
-            builder.Append("            if (");
-            for (int index = 0; index < commandPath.Length; index++)
-            {
-                if (index > 0)
-                    builder.AppendLine().Append("                && ");
-
-                builder.Append('(')
-                    .Append("commandTokens[")
-                    .Append(index.ToString(CultureInfo.InvariantCulture))
-                    .Append("] == ")
-                    .Append(ToLiteral(commandPath[index]))
-                    .Append(" || global::System.String.Equals(commandTokens[")
-                    .Append(index.ToString(CultureInfo.InvariantCulture))
-                    .Append("], ")
-                    .Append(ToLiteral(commandPath[index]))
-                    .Append(", global::System.StringComparison.OrdinalIgnoreCase))");
-            }
-
-            builder.AppendLine(")");
-            builder.AppendLine("            {");
-            builder.Append("                if (global::Manifold.Cli.CliBinding.ContainsReservedGlobalFlag(commandTokens, ")
-                .Append(commandPath.Length.ToString(CultureInfo.InvariantCulture))
-                .AppendLine("))");
-            builder.AppendLine("                {");
-            builder.AppendLine("                    invocation = default;");
-            builder.AppendLine("                    return false;");
-            builder.AppendLine("                }");
-            builder.AppendLine();
-            builder.Append("                invocation = Invoke")
-                .Append(GetOperationMethodBaseName(operation.OperationId))
-                .Append("FastAsync(commandTokens, ")
-                .Append(commandPath.Length.ToString(CultureInfo.InvariantCulture))
-                .AppendLine(", services, cancellationToken);");
-            builder.AppendLine("                return true;");
-            builder.AppendLine("            }");
-            builder.AppendLine("        }");
-        }
-
-        builder.AppendLine();
-        builder.AppendLine("        invocation = default;");
-        builder.AppendLine("        return false;");
-        builder.AppendLine("    }");
-        builder.AppendLine();
+        AppendCliDispatch(builder, operations, synchronous: true);
+        AppendCliDispatch(builder, operations, synchronous: false);
+        if (supportsSpanBinding)
+            AppendCliDispatch(builder, operations, synchronous: true, json: true);
         builder.AppendLine("    public bool TryInvoke(");
         builder.AppendLine("        string operationId,");
         builder.AppendLine("        global::System.Collections.Generic.IReadOnlyDictionary<string, string> options,");
@@ -926,19 +843,113 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         builder.AppendLine();
 
         foreach (OperationCandidate operation in operations.Where(static operation => operation.Visibility is not OperationVisibilityCandidate.McpOnly))
-            AppendCliInvoker(builder, operation);
+            AppendCliInvoker(builder, operation, supportsSpanBinding);
 
         foreach (OperationCandidate operation in operations.Where(static operation =>
                      operation.Visibility is not OperationVisibilityCandidate.McpOnly &&
                      CanUseFastCliInvoker(operation)))
         {
-            if (CanUseFastSyncCliInvoker(operation))
-                AppendFastSyncCliInvoker(builder, operation);
-            AppendFastCliInvoker(builder, operation);
+            AppendFastCliInvoker(builder, operation, supportsSpanBinding);
         }
 
         builder.AppendLine("}");
         return builder.ToString();
+    }
+
+    private static void AppendCliDispatch(
+        StringBuilder builder, IReadOnlyList<OperationCandidate> operations, bool synchronous, bool json = false)
+    {
+        bool Supports(OperationCandidate operation) => json ? CanUseFastJson(operation) :
+            synchronous ? CanUseFastSyncCliInvoker(operation) : CanUseFastCliInvoker(operation);
+
+        string method = json ? "TryInvokeFastJson" : synchronous ? "TryInvokeFastSync" : "TryInvokeFast";
+        builder.Append("    public bool ").Append(method).AppendLine("(");
+        builder.AppendLine(json ? "        global::System.ReadOnlySpan<string> commandTokens," : "        string[] commandTokens,");
+        builder.AppendLine("        global::System.IServiceProvider? services,");
+        builder.AppendLine("        global::System.Threading.CancellationToken cancellationToken,");
+        builder.AppendLine(synchronous
+            ? "        out global::Manifold.Cli.FastCliInvocationResult invocation)"
+            : "        out global::System.Threading.Tasks.ValueTask<global::Manifold.Cli.FastCliInvocationResult> invocation)");
+        builder.AppendLine("    {");
+        var paths = operations
+            .Where(static operation => operation.Visibility is not OperationVisibilityCandidate.McpOnly)
+            .SelectMany(static operation => GetCliCommandPaths(operation).Select(path => (operation, path)))
+            .OrderByDescending(static item => item.path.Length)
+            .ThenBy(static item => item.operation.OperationId, StringComparer.Ordinal)
+            .GroupBy(static item => item.path[0], StringComparer.OrdinalIgnoreCase);
+
+        foreach (var group in paths)
+        {
+            // If a longer path needs a different invoker, do not accidentally run
+            // a shorter command sharing its prefix.
+            if (!group.Any(item => Supports(item.operation)))
+                continue;
+
+            builder.Append("        if (commandTokens.Length != 0 && global::System.String.Equals(commandTokens[0], ")
+                .Append(ToLiteral(group.Key)).AppendLine(", global::System.StringComparison.OrdinalIgnoreCase))");
+            builder.AppendLine("        {");
+            foreach ((OperationCandidate operation, ImmutableArray<string> path) in group)
+            {
+                string count = path.Length.ToString(CultureInfo.InvariantCulture);
+                bool supported = Supports(operation);
+                if (!supported && !group.Any(item => item.path.Length < path.Length))
+                    continue;
+
+                builder.Append("            if (commandTokens.Length >= ").Append(count);
+                for (int index = 1; index < path.Length; index++)
+                {
+                    builder.AppendLine().Append("                && global::System.String.Equals(commandTokens[")
+                        .Append(index.ToString(CultureInfo.InvariantCulture)).Append("], ")
+                        .Append(ToLiteral(path[index])).Append(", global::System.StringComparison.OrdinalIgnoreCase)");
+                }
+
+                builder.AppendLine(")");
+                builder.AppendLine("            {");
+                if (supported)
+                {
+                    if (json)
+                    {
+                        int arguments = operation.Parameters.Count(static p => p.Source == ParameterSourceCandidate.Argument);
+                        builder.Append("                if (global::Manifold.Cli.CliBinding.IsPlainArgumentList(commandTokens, ")
+                            .Append(count).Append(", ").Append(arguments.ToString(CultureInfo.InvariantCulture)).AppendLine("))");
+                    }
+                    else
+                    {
+                        builder.Append("                if (!global::Manifold.Cli.CliBinding.ContainsReservedGlobalFlag(commandTokens, ")
+                            .Append(count).AppendLine("))");
+                    }
+                    builder.AppendLine("                {");
+                    bool syncOperation = CanUseFastSyncCliInvoker(operation);
+                    string call = "Invoke" + GetOperationMethodBaseName(operation.OperationId) +
+                                  (syncOperation ? "FastSync" : "FastAsync") + "(commandTokens, " + count + ", services, cancellationToken)";
+                    AppendFastDispatchAssignment(builder, operation, call, "                    ", cli: true, wrap: !synchronous && syncOperation);
+                    builder.AppendLine("                    return true;");
+                    builder.AppendLine("                }");
+                }
+
+                builder.AppendLine("                invocation = default;");
+                builder.AppendLine("                return false;");
+                builder.AppendLine("            }");
+            }
+
+            builder.AppendLine("        }");
+        }
+
+        builder.AppendLine("        invocation = default;");
+        builder.AppendLine("        return false;");
+        builder.AppendLine("    }");
+        builder.AppendLine();
+    }
+
+    private static bool CanUseFastJson(OperationCandidate operation)
+    {
+        return CanUseFastSyncCliInvoker(operation) &&
+               operation.FormatterTypeName is null &&
+               !operation.Parameters.Any(static p => p.Source == ParameterSourceCandidate.Option) &&
+               operation.Parameters.Where(static p => p.Source == ParameterSourceCandidate.Argument)
+                   .OrderBy(static p => p.Position).Select(static (p, i) => p.Required && p.Position == i).All(static match => match) &&
+               TryGetFastResultFactory(operation.ResultTypeName, out string? factory) &&
+               factory is "FromBoolean" or "FromNumber" or "FromLargeNumber" or "FromPreciseNumber" or "FromRealNumber";
     }
 
     private static void AppendOperationInvoker(StringBuilder builder, OperationCandidate operation)
@@ -1052,16 +1063,13 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         builder.AppendLine("{");
         builder.AppendLine("    private static readonly global::Manifold.Mcp.McpToolDescriptor[] tools =");
         builder.AppendLine("    [");
-        foreach (OperationCandidate operation in operations.Where(static operation =>
-                     operation.Visibility is not OperationVisibilityCandidate.CliOnly &&
-                     !string.IsNullOrWhiteSpace(operation.McpToolName)))
-        {
-            AppendMcpToolDescriptor(builder, operation);
-        }
+        OperationCandidate[] tools = operations.Where(static operation =>
+            operation.Visibility is not OperationVisibilityCandidate.CliOnly &&
+            !string.IsNullOrWhiteSpace(operation.McpToolName)).ToArray();
+        foreach (OperationCandidate tool in tools)
+            AppendMcpToolDescriptor(builder, tool);
 
         builder.AppendLine("    ];");
-        builder.AppendLine();
-        builder.AppendLine("    private static readonly global::System.Collections.Generic.Dictionary<string, global::Manifold.Mcp.McpToolDescriptor> toolsByName = CreateToolsByName();");
         builder.AppendLine();
         builder.AppendLine("    public static global::System.Collections.Generic.IReadOnlyList<global::Manifold.Mcp.McpToolDescriptor> Tools => tools;");
         builder.AppendLine();
@@ -1073,22 +1081,16 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         builder.AppendLine("    public static bool TryFind(string toolName, out global::Manifold.Mcp.McpToolDescriptor descriptor)");
         builder.AppendLine("    {");
         builder.AppendLine("        global::System.ArgumentNullException.ThrowIfNull(toolName);");
-        builder.AppendLine("        return toolsByName.TryGetValue(toolName, out descriptor);");
-        builder.AppendLine("    }");
-        builder.AppendLine();
-        builder.AppendLine("    private static global::System.Collections.Generic.Dictionary<string, global::Manifold.Mcp.McpToolDescriptor> CreateToolsByName()");
-        builder.AppendLine("    {");
-        builder.AppendLine("        global::System.Collections.Generic.Dictionary<string, global::Manifold.Mcp.McpToolDescriptor> map = new(tools.Length, global::System.StringComparer.Ordinal);");
-        builder.AppendLine("        foreach (global::Manifold.Mcp.McpToolDescriptor tool in tools)");
-        builder.AppendLine("            map.Add(tool.Name, tool);");
-        builder.AppendLine();
-        builder.AppendLine("        return map;");
+        if (tools.Length != 0)
+            AppendDescriptorLookup(builder, tools.Select(static tool => tool.McpToolName!), "toolName", "tools");
+        builder.AppendLine("        descriptor = default;");
+        builder.AppendLine("        return false;");
         builder.AppendLine("    }");
         builder.AppendLine("}");
         return builder.ToString();
     }
 
-    private static string GenerateMcpInvokerSource(IReadOnlyList<OperationCandidate> operations)
+    private static string GenerateMcpInvokerSource(IReadOnlyList<OperationCandidate> operations, bool supportsUtf8)
     {
         StringBuilder builder = new();
         builder.AppendLine("// <auto-generated/>");
@@ -1097,76 +1099,82 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         builder.AppendLine();
         builder.AppendLine("public sealed class GeneratedMcpInvoker : global::Manifold.Mcp.IMcpToolInvoker, global::Manifold.Mcp.IFastMcpToolInvoker, global::Manifold.Mcp.IFastSyncMcpToolInvoker");
         builder.AppendLine("{");
-        builder.AppendLine("    public bool TryInvokeFastSync(");
-        builder.AppendLine("        string toolName,");
-        builder.AppendLine("        global::System.Text.Json.JsonElement? arguments,");
-        builder.AppendLine("        global::System.IServiceProvider? services,");
-        builder.AppendLine("        global::System.Threading.CancellationToken cancellationToken,");
-        builder.AppendLine("        out global::Manifold.Mcp.FastMcpInvocationResult invocation)");
-        builder.AppendLine("    {");
-        builder.AppendLine("        global::System.ArgumentNullException.ThrowIfNull(toolName);");
-        builder.AppendLine();
-        AppendMcpSwitchDispatch(
-            builder,
-            operations.Where(static operation =>
-                operation.Visibility is not OperationVisibilityCandidate.CliOnly &&
-                !string.IsNullOrWhiteSpace(operation.McpToolName) &&
-                CanUseFastSyncMcpInvoker(operation)),
-            "invocation = Invoke{0}FastSync(arguments, services, cancellationToken);",
-            "invocation = default;");
-        builder.AppendLine("    }");
-        builder.AppendLine();
-        builder.AppendLine("    public bool TryInvokeFast(");
-        builder.AppendLine("        string toolName,");
-        builder.AppendLine("        global::System.Text.Json.JsonElement? arguments,");
-        builder.AppendLine("        global::System.IServiceProvider? services,");
-        builder.AppendLine("        global::System.Threading.CancellationToken cancellationToken,");
-        builder.AppendLine("        out global::System.Threading.Tasks.ValueTask<global::Manifold.Mcp.FastMcpInvocationResult> invocation)");
-        builder.AppendLine("    {");
-        builder.AppendLine("        global::System.ArgumentNullException.ThrowIfNull(toolName);");
-        builder.AppendLine();
-        AppendMcpSwitchDispatch(
-            builder,
-            operations.Where(static operation =>
-                operation.Visibility is not OperationVisibilityCandidate.CliOnly &&
-                !string.IsNullOrWhiteSpace(operation.McpToolName)),
-            "invocation = Invoke{0}FastAsync(arguments, services, cancellationToken);",
-            "invocation = default;");
-        builder.AppendLine("    }");
-        builder.AppendLine();
-        builder.AppendLine("    public bool TryInvoke(");
-        builder.AppendLine("        string toolName,");
-        builder.AppendLine("        global::System.Text.Json.JsonElement? arguments,");
-        builder.AppendLine("        global::System.IServiceProvider? services,");
-        builder.AppendLine("        global::System.Threading.CancellationToken cancellationToken,");
-        builder.AppendLine("        out global::System.Threading.Tasks.ValueTask<global::Manifold.OperationInvocationResult> invocation)");
-        builder.AppendLine("    {");
-        builder.AppendLine("        global::System.ArgumentNullException.ThrowIfNull(toolName);");
-        builder.AppendLine();
-        AppendMcpSwitchDispatch(
-            builder,
-            operations.Where(static operation =>
-                operation.Visibility is not OperationVisibilityCandidate.CliOnly &&
-                !string.IsNullOrWhiteSpace(operation.McpToolName)),
-            "invocation = Invoke{0}Async(arguments, services, cancellationToken);",
-            "invocation = default;");
-        builder.AppendLine("    }");
-        builder.AppendLine();
-        foreach (OperationCandidate operation in operations.Where(static operation =>
-                     operation.Visibility is not OperationVisibilityCandidate.CliOnly &&
-                     !string.IsNullOrWhiteSpace(operation.McpToolName)))
+        OperationCandidate[] tools = operations
+            .Where(static operation => operation.Visibility is not OperationVisibilityCandidate.CliOnly &&
+                                       !string.IsNullOrWhiteSpace(operation.McpToolName))
+            .OrderBy(static operation => operation.McpToolName, StringComparer.Ordinal)
+            .ToArray();
+
+        AppendMcpDispatch(builder, tools, synchronous: true, utf8: false);
+        AppendMcpDispatch(builder, tools, synchronous: false, utf8: false);
+        if (supportsUtf8)
         {
-            AppendMcpInvokerMethod(builder, operation);
-            AppendFastMcpInvokerMethod(builder, operation);
-            if (CanUseFastSyncMcpInvoker(operation))
-                AppendFastSyncMcpInvokerMethod(builder, operation);
+            AppendMcpDispatch(builder, tools, synchronous: true, utf8: true);
+            AppendMcpDispatch(builder, tools, synchronous: false, utf8: true);
+        }
+        AppendMcpDispatch(builder, tools, synchronous: false, utf8: false, fast: false);
+        McpInput domInput = supportsUtf8 ? McpInput.JsonElement : McpInput.LegacyJsonElement;
+        foreach (OperationCandidate operation in tools)
+        {
+            AppendMcpInvokerMethod(builder, operation, domInput);
+            AppendFastMcpInvokerMethod(builder, operation, domInput);
+            if (supportsUtf8)
+                AppendFastMcpInvokerMethod(builder, operation, McpInput.Utf8);
         }
 
         builder.AppendLine("}");
         return builder.ToString();
     }
 
-    private static void AppendCliInvoker(StringBuilder builder, OperationCandidate operation)
+    private static void AppendMcpDispatch(
+        StringBuilder builder, OperationCandidate[] tools, bool synchronous, bool utf8, bool fast = true)
+    {
+        string method = fast ? "TryInvokeFast" : "TryInvoke";
+        if (synchronous)
+            method += "Sync";
+        if (utf8)
+            method += "Utf8";
+
+        string result = fast ? "global::Manifold.Mcp.FastMcpInvocationResult" : "global::Manifold.OperationInvocationResult";
+        builder.Append("    public bool ").Append(method).AppendLine("(");
+        builder.AppendLine("        string toolName,");
+        builder.AppendLine(utf8
+            ? "        global::System.ReadOnlySpan<byte> arguments,"
+            : "        global::System.Text.Json.JsonElement? arguments,");
+        builder.AppendLine("        global::System.IServiceProvider? services,");
+        builder.AppendLine("        global::System.Threading.CancellationToken cancellationToken,");
+        builder.Append("        out ").Append(synchronous ? result : "global::System.Threading.Tasks.ValueTask<" + result + ">")
+            .AppendLine(" invocation)");
+        builder.AppendLine("    {");
+        builder.AppendLine("        global::System.ArgumentNullException.ThrowIfNull(toolName);");
+        builder.AppendLine("        switch (toolName)");
+        builder.AppendLine("        {");
+        foreach (OperationCandidate operation in tools)
+        {
+            bool syncTool = CanUseFastSyncMcpInvoker(operation);
+            if (synchronous && !syncTool)
+                continue;
+
+            bool wrap = fast && !synchronous && syncTool;
+            string suffix = !fast ? "Async" : utf8 ? "FastUtf8" : syncTool ? "FastSync" : "FastAsync";
+            builder.Append("            case ").Append(ToLiteral(operation.McpToolName!)).AppendLine(":");
+            string call = "Invoke" + GetOperationMethodBaseName(operation.OperationId) + suffix + "(arguments, services, cancellationToken)";
+            if (fast)
+                AppendFastDispatchAssignment(builder, operation, call, "                ", cli: false, wrap);
+            else
+                builder.Append("                invocation = ").Append(call).AppendLine(";");
+            builder.AppendLine("                return true;");
+        }
+
+        builder.AppendLine("            default:");
+        builder.AppendLine("                invocation = default;");
+        builder.AppendLine("                return false;");
+        builder.AppendLine("        }");
+        builder.AppendLine("    }");
+        builder.AppendLine();
+    }
+
+    private static void AppendCliInvoker(StringBuilder builder, OperationCandidate operation, bool supportsSpanBinding)
     {
         string methodBaseName = GetOperationMethodBaseName(operation.OperationId);
         builder.Append("    private static ");
@@ -1181,7 +1189,7 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         builder.AppendLine("    {");
 
         foreach (ParameterCandidate parameter in operation.Parameters)
-            AppendCliParameterBinding(builder, parameter);
+            AppendCliParameterBinding(builder, parameter, supportsSpanBinding);
 
         string invocationExpression;
         if (operation.InvocationKind == InvocationKind.InstanceOperation)
@@ -1234,7 +1242,7 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         builder.AppendLine();
     }
 
-    private static void AppendFastSyncCliInvoker(StringBuilder builder, OperationCandidate operation)
+    private static void AppendFastCliInvoker(StringBuilder builder, OperationCandidate operation, bool supportsSpanBinding)
     {
         string methodBaseName = GetOperationMethodBaseName(operation.OperationId);
         string commandDisplay = operation.CliCommandPath is { } cliCommandPath && !cliCommandPath.IsDefaultOrEmpty
@@ -1247,17 +1255,267 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         ParameterCandidate[] optionParameters = operation.Parameters
             .Where(static parameter => parameter.Source == ParameterSourceCandidate.Option)
             .ToArray();
-        (ParameterCandidate Parameter, string OptionName, string ExactToken, string InlinePrefix)[] optionVariants = optionParameters
-            .SelectMany(static parameter => GetCliOptionNames(parameter)
-                .Select(optionName => (parameter, optionName, "--" + optionName, "--" + optionName + "=")))
-            .ToArray();
-
-        builder.AppendLine("    private static global::Manifold.Cli.FastCliInvocationResult Invoke" + methodBaseName + "FastSync(");
-        builder.AppendLine("        string[] commandTokens,");
+        if (CanUseFastSyncCliInvoker(operation))
+            builder.AppendLine("    private static global::Manifold.Cli.FastCliInvocationResult Invoke" + methodBaseName + "FastSync(");
+        else
+            builder.AppendLine("    private static global::System.Threading.Tasks.ValueTask<global::Manifold.Cli.FastCliInvocationResult> Invoke" + methodBaseName + "FastAsync(");
+        builder.AppendLine(CanUseFastJson(operation)
+            ? "        global::System.ReadOnlySpan<string> commandTokens,"
+            : "        string[] commandTokens,");
         builder.AppendLine("        int startIndex,");
         builder.AppendLine("        global::System.IServiceProvider? services,");
         builder.AppendLine("        global::System.Threading.CancellationToken cancellationToken)");
         builder.AppendLine("    {");
+
+        if (optionParameters.Length == 0 && argumentParameters.Select(static (p, i) => p.Required && p.Position == i).All(static matches => matches))
+            AppendPositionalBindings(builder, argumentParameters, commandDisplay, supportsSpanBinding);
+        else
+            AppendMixedBindings(builder, operation, argumentParameters, optionParameters, commandDisplay, supportsSpanBinding);
+
+        foreach (ParameterCandidate parameter in operation.Parameters)
+        {
+            if (parameter.Source == ParameterSourceCandidate.CancellationToken)
+            {
+                builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(GetBoundVariableName(parameter))
+                    .AppendLine(" = cancellationToken;");
+            }
+            else if (parameter.Source == ParameterSourceCandidate.Service)
+            {
+                builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(GetBoundVariableName(parameter))
+                    .Append(" = global::Manifold.Cli.CliBinding.GetRequiredService<").Append(parameter.ParameterTypeName)
+                    .AppendLine(">(services);");
+            }
+        }
+
+        string invocationExpression;
+        if (operation.InvocationKind == InvocationKind.InstanceOperation)
+        {
+            AppendRequestBinding(builder, operation, "__request", static parameter => GetBoundVariableName(parameter));
+            builder.Append("        ").Append(operation.DeclaringTypeName).Append(" __operation = global::Manifold.Cli.CliBinding.GetRequiredServiceOrThrow<")
+                .Append(operation.DeclaringTypeName).AppendLine(">(services);");
+            invocationExpression = "__operation." + operation.MethodName + "(__request, global::Manifold.OperationContext.ForCli(" +
+                                   ToLiteral(operation.OperationId) +
+                                   ", services, cancellationToken: cancellationToken))";
+        }
+        else
+        {
+            invocationExpression = operation.DeclaringTypeName + "." + operation.MethodName + "(" +
+                                   string.Join(", ", operation.Parameters.Select(static parameter => GetBoundVariableName(parameter))) + ")";
+        }
+
+        AppendFastReturn(builder, operation, invocationExpression, cli: true, emitHelpers: true);
+    }
+
+    private static void AppendFastDispatchAssignment(
+        StringBuilder builder, OperationCandidate operation, string call, string indent, bool cli, bool wrap)
+    {
+        if (operation.ReturnKind is MethodReturnKind.Value or MethodReturnKind.Void)
+        {
+            builder.Append(indent).Append("invocation = ");
+            if (wrap)
+                builder.Append("global::System.Threading.Tasks.ValueTask.FromResult(");
+            builder.Append(call).AppendLine(wrap ? ");" : ";");
+            return;
+        }
+
+        // Async invokers previously captured binding and synchronous operation
+        // failures in the returned task, including OperationCanceledException.
+        string task = operation.ReturnKind is MethodReturnKind.Task or MethodReturnKind.TaskOfT ? "Task" : "ValueTask";
+        string typeArgument = operation.ReturnKind is MethodReturnKind.TaskOfT or MethodReturnKind.ValueTaskOfT
+            ? "<" + operation.ResultTypeName + ">" : string.Empty;
+        builder.Append(indent).AppendLine("try");
+        builder.Append(indent).AppendLine("{");
+        builder.Append(indent).Append("    invocation = ").Append(call).AppendLine(";");
+        builder.Append(indent).AppendLine("}");
+        builder.Append(indent).AppendLine("catch (global::System.Exception error)");
+        builder.Append(indent).AppendLine("{");
+        builder.Append(indent).Append("    invocation = Await").Append(GetOperationMethodBaseName(operation.OperationId))
+            .Append("(global::System.Threading.Tasks.").Append(task).Append(".FromException").Append(typeArgument)
+            .Append("(error)").Append(FormatterArguments(operation, cli)).AppendLine(");");
+        builder.Append(indent).AppendLine("}");
+    }
+
+    private static string FormatterArguments(OperationCandidate operation, bool cli)
+    {
+        return cli && !string.IsNullOrWhiteSpace(operation.FormatterTypeName)
+            ? ", services, cancellationToken" : string.Empty;
+    }
+
+    private static void AppendFastReturn(
+        StringBuilder builder, OperationCandidate operation, string expression, bool cli, bool emitHelpers)
+    {
+        string result = cli ? "global::Manifold.Cli.FastCliInvocationResult" : "global::Manifold.Mcp.FastMcpInvocationResult";
+        bool hasValue = operation.ReturnKind is MethodReturnKind.Value or MethodReturnKind.TaskOfT or MethodReturnKind.ValueTaskOfT;
+        if (operation.ReturnKind is MethodReturnKind.Value or MethodReturnKind.Void)
+        {
+            if (hasValue)
+                builder.Append("        ").Append(operation.ResultTypeName).Append(" result = ").Append(expression).AppendLine(";");
+            else
+                builder.Append("        ").Append(expression).AppendLine(";");
+        }
+        else
+        {
+            // Do not create an async state machine for an already completed
+            // Task/ValueTask. The UTF-8 and DOM invokers share the continuation.
+            string name = GetOperationMethodBaseName(operation.OperationId);
+            string arguments = FormatterArguments(operation, cli);
+            string parameters = arguments.Length == 0 ? string.Empty :
+                ", global::System.IServiceProvider? services, global::System.Threading.CancellationToken cancellationToken";
+            string map = hasValue ? "Map" + name + "(pending.GetAwaiter().GetResult()" + arguments + ")" : result + ".None";
+            builder.Append("        var pending = ").Append(expression).AppendLine(";");
+            builder.AppendLine("        if (!pending.IsCompletedSuccessfully)");
+            builder.Append("            return Await").Append(name).Append("(pending").Append(arguments).AppendLine(");");
+            if (!hasValue)
+                builder.AppendLine("        pending.GetAwaiter().GetResult();");
+            builder.Append("        return global::System.Threading.Tasks.ValueTask.FromResult(").Append(map).AppendLine(");");
+            builder.AppendLine("    }");
+            builder.AppendLine();
+
+            if (!emitHelpers)
+                return;
+
+            builder.Append("    private static async global::System.Threading.Tasks.ValueTask<").Append(result)
+                .Append("> Await").Append(name).Append('(').Append(operation.MethodReturnTypeName).Append(" pending")
+                .Append(parameters).AppendLine(")");
+            builder.AppendLine("    {");
+            if (hasValue)
+            {
+                builder.Append("        return Map").Append(name).Append("(await pending.ConfigureAwait(false)").Append(arguments).AppendLine(");");
+                builder.AppendLine("    }");
+                builder.AppendLine();
+                builder.Append("    private static ").Append(result).Append(" Map").Append(name)
+                    .Append('(').Append(operation.ResultTypeName).Append(" result").Append(parameters).AppendLine(")");
+                builder.AppendLine("    {");
+            }
+            else
+            {
+                builder.AppendLine("        await pending.ConfigureAwait(false);");
+            }
+        }
+
+        if (!hasValue)
+            builder.Append("        return ").Append(result).AppendLine(".None;");
+        else if (cli)
+            AppendFastCliResultReturn(builder, operation);
+        else
+            AppendFastMcpResultReturn(builder, operation);
+        builder.AppendLine("    }");
+        builder.AppendLine();
+    }
+
+    private static void AppendPositionalBindings(
+        StringBuilder builder, ParameterCandidate[] parameters, string commandDisplay, bool supportsSpanBinding)
+    {
+        for (int i = 0; i < parameters.Length; i++)
+        {
+            ParameterCandidate parameter = parameters[i];
+            string displayName = parameter.CliName ?? parameter.Name;
+            string slot = "startIndex + " + i.ToString(CultureInfo.InvariantCulture);
+            builder.Append("        if (commandTokens.Length <= ").Append(slot).AppendLine(")");
+            builder.Append("            throw new global::System.ArgumentException(")
+                .Append(ToLiteral($"Missing required argument '{displayName}'.")).AppendLine(");");
+            builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(GetBoundVariableName(parameter))
+                .Append(" = ").Append(GetFastCliParseExpression(parameter, "commandTokens[" + slot + "]", displayName, supportsSpanBinding))
+                .AppendLine(";");
+        }
+
+        string count = parameters.Length.ToString(CultureInfo.InvariantCulture);
+        builder.Append("        if (commandTokens.Length > startIndex + ").Append(count).AppendLine(")");
+        builder.Append("            throw new global::System.ArgumentException(")
+            .Append(ToLiteral($"Unexpected argument '{{current}}' for command '{commandDisplay}'."))
+            .Append(".Replace(\"{current}\", commandTokens[startIndex + ").Append(count).AppendLine("]));");
+    }
+
+    // Commands that previously used the dictionary binder select the primary
+    // name before aliases, and the last token for each individual spelling.
+    // Record the source token and parse only the winning value, even for arrays.
+    private static bool UsesDictionaryPrecedence(ParameterCandidate parameter)
+    {
+        return parameter.Source is ParameterSourceCandidate.Argument or ParameterSourceCandidate.Option &&
+               (parameter.IsEnum || parameter.ParameterTypeName.EndsWith("?", StringComparison.Ordinal) ||
+                TryGetArrayElement(parameter.ParameterTypeName, out _));
+    }
+
+    private static void AppendOptionValue(
+        StringBuilder builder, ParameterCandidate parameter, string optionName, int priority, int offset, bool supportsSpanBinding)
+    {
+        string bound = GetBoundVariableName(parameter);
+        string displayName = parameter.CliName ?? parameter.Name;
+        string value = bound + "Value";
+        string start = offset.ToString(CultureInfo.InvariantCulture);
+        bool inline = offset > 0;
+        if (!inline)
+        {
+            builder.Append("                            string ").Append(value)
+                .Append(" = global::Manifold.Cli.CliBinding.ParseRequiredOptionValue(commandTokens, ref index, ")
+                .Append(ToLiteral(optionName)).AppendLine(");");
+        }
+
+        if (priority >= 0)
+        {
+            string selected = "selected" + bound;
+            string rank = priority.ToString(CultureInfo.InvariantCulture);
+            if (priority > 0)
+            {
+                builder.Append("                            if (").Append(selected).Append(".Token is null || ")
+                    .Append(selected).Append(".Priority >= ").Append(rank).AppendLine(")");
+                builder.Append("    ");
+            }
+            builder.Append("                            ").Append(selected).Append(" = (")
+                .Append(inline ? "current" : value).Append(", ").Append(start).Append(", ").Append(rank).AppendLine(");");
+        }
+        else
+        {
+            if (inline)
+            {
+                builder.Append("                            global::System.ReadOnlySpan<char> ").Append(value)
+                    .Append(" = global::System.MemoryExtensions.AsSpan(current, ").Append(start).AppendLine(");");
+                builder.Append("                            if (global::System.MemoryExtensions.IsWhiteSpace(").Append(value).AppendLine("))");
+                builder.Append("                                throw new global::System.ArgumentException(")
+                    .Append(ToLiteral($"The --{optionName} option requires a non-empty value.")).AppendLine(");");
+            }
+            builder.Append("                            ").Append(bound).Append(" = ")
+                .Append(GetFastCliParseExpression(parameter, value, displayName, supportsSpanBinding, inline)).AppendLine(";");
+            if (parameter.Required)
+                builder.Append("                            ").Append(bound).AppendLine("Set = true;");
+        }
+        builder.AppendLine("                            continue;");
+        builder.AppendLine("                        }");
+    }
+
+    private static void AppendSelectedOption(StringBuilder builder, ParameterCandidate parameter, bool supportsSpanBinding)
+    {
+        string bound = GetBoundVariableName(parameter);
+        string selected = "selected" + bound;
+        string displayName = parameter.CliName ?? parameter.Name;
+        bool needsString = TryGetFastCliParserMethod(parameter.ParameterTypeName, out string? parser) &&
+                           parser is "identity" or "ParseUri";
+        string slice = needsString
+            ? selected + ".Token.Substring(" + selected + ".Offset)"
+            : "global::System.MemoryExtensions.AsSpan(" + selected + ".Token, " + selected + ".Offset)";
+        builder.Append("        if (").Append(selected).AppendLine(".Token is not null)");
+        builder.AppendLine("        {");
+        builder.Append("            var value = ").Append(slice).AppendLine(";");
+        builder.Append("            ").Append(bound).Append(" = ")
+            .Append(GetFastCliParseExpression(parameter, "value", displayName, supportsSpanBinding, inline: !needsString)).AppendLine(";");
+        builder.AppendLine("        }");
+        if (parameter.Required)
+        {
+            builder.AppendLine("        else");
+            builder.Append("            throw new global::System.ArgumentException(")
+                .Append(ToLiteral($"Missing required --{displayName} option.")).AppendLine(");");
+        }
+    }
+
+    private static void AppendMixedBindings(
+        StringBuilder builder, OperationCandidate operation,
+        ParameterCandidate[] argumentParameters, ParameterCandidate[] optionParameters, string commandDisplay, bool supportsSpanBinding)
+    {
+        bool deferOptions = operation.Parameters.Any(UsesDictionaryPrecedence);
+        var optionVariants = optionParameters
+            .SelectMany(parameter => GetCliOptionNames(parameter)
+                .Select((name, index) => (Parameter: parameter, OptionName: name, Priority: deferOptions ? index : -1)))
+            .ToArray();
 
         foreach (ParameterCandidate parameter in operation.Parameters.Where(static parameter =>
                      parameter.Source is ParameterSourceCandidate.Argument or ParameterSourceCandidate.Option))
@@ -1265,7 +1523,9 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
             string boundName = GetBoundVariableName(parameter);
             builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(boundName)
                 .Append(" = ").Append(GetFastCliDefaultExpression(parameter.ParameterTypeName)).AppendLine(";");
-            if (parameter.Required)
+            if (deferOptions && parameter.Source == ParameterSourceCandidate.Option)
+                builder.Append("        (string? Token, int Offset, int Priority) selected").Append(boundName).AppendLine(" = default;");
+            else if (parameter.Required)
                 builder.Append("        bool ").Append(boundName).AppendLine("Set = false;");
         }
 
@@ -1280,54 +1540,34 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         {
             builder.AppendLine("            if (current.Length > 1 && current[0] == '-' && current[1] == '-')");
             builder.AppendLine("            {");
+            bool simpleKeys = optionVariants.All(static variant =>
+                variant.OptionName.Length > 0 && (uint)((variant.OptionName[0] | 0x20) - 'a') <= 'z' - 'a');
             builder.AppendLine("                char optionDiscriminator = current.Length > 2");
-            builder.AppendLine("                    ? (char)(current[2] | (char)0x20)");
+            builder.AppendLine(simpleKeys ? "                    ? (char)(current[2] | (char)0x20)"
+                                          : "                    ? global::System.Char.ToUpperInvariant(current[2])");
             builder.AppendLine("                    : '\\0';");
             builder.AppendLine("                switch (optionDiscriminator)");
             builder.AppendLine("                {");
-            foreach (IGrouping<char, (ParameterCandidate Parameter, string OptionName, string ExactToken, string InlinePrefix)> optionGroup in optionVariants
-                         .GroupBy(static variant => char.ToLowerInvariant(variant.ExactToken[2]))
+            foreach (var optionGroup in optionVariants
+                         .GroupBy(variant => variant.OptionName.Length == 0 ? '\0' :
+                             simpleKeys ? char.ToLowerInvariant(variant.OptionName[0]) : char.ToUpperInvariant(variant.OptionName[0]))
                          .OrderBy(static group => group.Key))
             {
-                builder.Append("                    case '").Append(optionGroup.Key).AppendLine("':");
-                foreach ((ParameterCandidate parameter, string optionName, string exactToken, string inlinePrefix) in optionGroup)
+                builder.Append("                    case (char)0x").Append(((int)optionGroup.Key).ToString("X4", CultureInfo.InvariantCulture)).AppendLine(":");
+                foreach ((ParameterCandidate parameter, string optionName, int priority) in optionGroup)
                 {
-                    string boundName = GetBoundVariableName(parameter);
-                    string displayName = parameter.CliName ?? parameter.Name;
-                    string valueLocalName = boundName + "Value";
-
-                    builder.Append("                        if (current == ")
-                        .Append(ToLiteral(exactToken))
-                        .Append(" || global::System.String.Equals(current, ")
+                    string exactToken = "--" + optionName;
+                    string inlinePrefix = exactToken + "=";
+                    builder.Append("                        if (global::System.String.Equals(current, ")
                         .Append(ToLiteral(exactToken))
                         .AppendLine(", global::System.StringComparison.OrdinalIgnoreCase))");
                     builder.AppendLine("                        {");
-                    builder.Append("                            string ").Append(valueLocalName)
-                        .Append(" = global::Manifold.Cli.CliBinding.ParseRequiredOptionValue(commandTokens, ref index, ")
-                        .Append(ToLiteral(optionName)).AppendLine(");");
-                    builder.Append("                            ").Append(boundName).Append(" = ")
-                        .Append(GetFastCliParseExpression(parameter, valueLocalName, displayName))
-                        .AppendLine(";");
-                    if (parameter.Required)
-                        builder.Append("                            ").Append(boundName).AppendLine("Set = true;");
-                    builder.AppendLine("                            continue;");
-                    builder.AppendLine("                        }");
+                    AppendOptionValue(builder, parameter, optionName, priority, 0, supportsSpanBinding);
                     builder.Append("                        if (current.StartsWith(")
                         .Append(ToLiteral(inlinePrefix))
                         .AppendLine(", global::System.StringComparison.OrdinalIgnoreCase))");
                     builder.AppendLine("                        {");
-                    builder.Append("                            string ").Append(valueLocalName).Append(" = current.Substring(")
-                        .Append(inlinePrefix.Length.ToString(CultureInfo.InvariantCulture)).AppendLine(");");
-                    builder.Append("                            if (global::System.String.IsNullOrWhiteSpace(").Append(valueLocalName).AppendLine("))");
-                    builder.Append("                                throw new global::System.ArgumentException(")
-                        .Append(ToLiteral($"The --{optionName} option requires a non-empty value.")).AppendLine(");");
-                    builder.Append("                            ").Append(boundName).Append(" = ")
-                        .Append(GetFastCliParseExpression(parameter, valueLocalName, displayName))
-                        .AppendLine(";");
-                    if (parameter.Required)
-                        builder.Append("                            ").Append(boundName).AppendLine("Set = true;");
-                    builder.AppendLine("                            continue;");
-                    builder.AppendLine("                        }");
+                    AppendOptionValue(builder, parameter, optionName, priority, inlinePrefix.Length, supportsSpanBinding);
                 }
 
                 builder.AppendLine("                        break;");
@@ -1352,7 +1592,7 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
                     .Append(parameter.Position!.Value.ToString(CultureInfo.InvariantCulture))
                     .AppendLine(":");
                 builder.Append("                    ").Append(boundName).Append(" = ")
-                    .Append(GetFastCliParseExpression(parameter, "current", displayName)).AppendLine(";");
+                    .Append(GetFastCliParseExpression(parameter, "current", displayName, supportsSpanBinding)).AppendLine(";");
                 if (parameter.Required)
                     builder.Append("                    ").Append(boundName).AppendLine("Set = true;");
                 builder.AppendLine("                    argumentIndex++;");
@@ -1374,6 +1614,12 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
 
         builder.AppendLine("        }");
 
+        if (deferOptions)
+        {
+            foreach (ParameterCandidate parameter in optionParameters)
+                AppendSelectedOption(builder, parameter, supportsSpanBinding);
+        }
+
         foreach (ParameterCandidate parameter in operation.Parameters.Where(static parameter => parameter.Required))
         {
             string boundName = GetBoundVariableName(parameter);
@@ -1385,7 +1631,7 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
                         .Append(ToLiteral($"Missing required argument '{parameter.CliName ?? parameter.Name}'."))
                         .AppendLine(");");
                     break;
-                case ParameterSourceCandidate.Option:
+                case ParameterSourceCandidate.Option when !deferOptions:
                     builder.Append("        if (!").Append(boundName).AppendLine("Set)");
                     builder.Append("            throw new global::System.ArgumentException(")
                         .Append(ToLiteral($"Missing required --{parameter.CliName ?? parameter.Name} option."))
@@ -1393,280 +1639,16 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
                     break;
             }
         }
-
-        foreach (ParameterCandidate parameter in operation.Parameters)
-        {
-            if (parameter.Source == ParameterSourceCandidate.CancellationToken)
-            {
-                builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(GetBoundVariableName(parameter))
-                    .AppendLine(" = cancellationToken;");
-            }
-            else if (parameter.Source == ParameterSourceCandidate.Service)
-            {
-                builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(GetBoundVariableName(parameter))
-                    .Append(" = global::Manifold.Cli.CliBinding.GetRequiredService<").Append(parameter.ParameterTypeName)
-                    .AppendLine(">(services);");
-            }
-        }
-
-        string invocationExpression;
-        if (operation.InvocationKind == InvocationKind.InstanceOperation)
-        {
-            AppendRequestBinding(builder, operation, "__request", static parameter => GetBoundVariableName(parameter));
-            builder.Append("        ").Append(operation.DeclaringTypeName).Append(" __operation = global::Manifold.Cli.CliBinding.GetRequiredServiceOrThrow<")
-                .Append(operation.DeclaringTypeName).AppendLine(">(services);");
-            invocationExpression = "__operation." + operation.MethodName + "(__request, global::Manifold.OperationContext.ForCli(" +
-                                   ToLiteral(operation.OperationId) +
-                                   ", services, cancellationToken: cancellationToken))";
-        }
-        else
-        {
-            invocationExpression = operation.DeclaringTypeName + "." + operation.MethodName + "(" +
-                                   string.Join(", ", operation.Parameters.Select(static parameter => GetBoundVariableName(parameter))) + ")";
-        }
-
-        switch (operation.ReturnKind)
-        {
-            case MethodReturnKind.Void:
-                builder.Append("        ").Append(invocationExpression).AppendLine(";");
-                builder.AppendLine("        return global::Manifold.Cli.FastCliInvocationResult.None;");
-                break;
-            case MethodReturnKind.Value:
-                builder.Append("        ").Append(operation.ResultTypeName).Append(" result = ").Append(invocationExpression).AppendLine(";");
-                AppendFastCliResultReturn(builder, operation, wrapInValueTask: false);
-                break;
-            default:
-                throw new InvalidOperationException("Unsupported fast sync CLI return kind.");
-        }
-
-        builder.AppendLine("    }");
-        builder.AppendLine();
     }
 
-    private static void AppendFastCliInvoker(StringBuilder builder, OperationCandidate operation)
+    private enum McpInput
     {
-        string methodBaseName = GetOperationMethodBaseName(operation.OperationId);
-        string commandDisplay = operation.CliCommandPath is { } cliCommandPath && !cliCommandPath.IsDefaultOrEmpty
-            ? string.Join(" ", cliCommandPath)
-            : operation.OperationId;
-        ParameterCandidate[] argumentParameters = operation.Parameters
-            .Where(static parameter => parameter.Source == ParameterSourceCandidate.Argument)
-            .OrderBy(static parameter => parameter.Position)
-            .ToArray();
-        ParameterCandidate[] optionParameters = operation.Parameters
-            .Where(static parameter => parameter.Source == ParameterSourceCandidate.Option)
-            .ToArray();
-
-        builder.Append("    private static ");
-        builder.Append(operation.ReturnKind is MethodReturnKind.TaskOfT or MethodReturnKind.ValueTaskOfT or MethodReturnKind.Task or MethodReturnKind.ValueTask
-            ? "async "
-            : string.Empty);
-        builder.AppendLine("global::System.Threading.Tasks.ValueTask<global::Manifold.Cli.FastCliInvocationResult> Invoke" + methodBaseName + "FastAsync(");
-        builder.AppendLine("        string[] commandTokens,");
-        builder.AppendLine("        int startIndex,");
-        builder.AppendLine("        global::System.IServiceProvider? services,");
-        builder.AppendLine("        global::System.Threading.CancellationToken cancellationToken)");
-        builder.AppendLine("    {");
-
-        foreach (ParameterCandidate parameter in operation.Parameters.Where(static parameter =>
-                     parameter.Source is ParameterSourceCandidate.Argument or ParameterSourceCandidate.Option))
-        {
-            string boundName = GetBoundVariableName(parameter);
-            builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(boundName)
-                .Append(" = ").Append(GetFastCliDefaultExpression(parameter.ParameterTypeName)).AppendLine(";");
-            if (parameter.Required)
-                builder.Append("        bool ").Append(boundName).AppendLine("Set = false;");
-        }
-
-        if (argumentParameters.Length > 0)
-            builder.AppendLine("        int argumentIndex = 0;");
-
-        builder.AppendLine("        for (int index = startIndex; index < commandTokens.Length; index++)");
-        builder.AppendLine("        {");
-        builder.AppendLine("            string current = commandTokens[index];");
-
-        if (optionParameters.Length > 0)
-        {
-            builder.AppendLine("            if (current.StartsWith(\"--\", global::System.StringComparison.Ordinal))");
-            builder.AppendLine("            {");
-            foreach (ParameterCandidate parameter in optionParameters)
-            {
-                foreach (string optionName in GetCliOptionNames(parameter))
-                {
-                    string exactToken = "--" + optionName;
-                    string boundName = GetBoundVariableName(parameter);
-                    string displayName = parameter.CliName ?? parameter.Name;
-                    string valueLocalName = boundName + "Value";
-
-                    builder.Append("                if (current == ")
-                        .Append(ToLiteral(exactToken))
-                        .Append(" || global::System.String.Equals(current, ")
-                        .Append(ToLiteral(exactToken))
-                        .AppendLine(", global::System.StringComparison.OrdinalIgnoreCase))");
-                    builder.AppendLine("                {");
-                    builder.Append("                    string ").Append(valueLocalName)
-                        .Append(" = global::Manifold.Cli.CliBinding.ParseRequiredOptionValue(commandTokens, ref index, ")
-                        .Append(ToLiteral(optionName)).AppendLine(");");
-                    builder.Append("                    ").Append(boundName).Append(" = ")
-                        .Append(GetFastCliParseExpression(parameter, valueLocalName, displayName))
-                        .AppendLine(";");
-                    if (parameter.Required)
-                        builder.Append("                    ").Append(boundName).AppendLine("Set = true;");
-                    builder.AppendLine("                    continue;");
-                    builder.AppendLine("                }");
-                }
-            }
-
-            foreach (ParameterCandidate parameter in optionParameters)
-            {
-                foreach (string optionName in GetCliOptionNames(parameter))
-                {
-                    string exactToken = "--" + optionName;
-                    string inlinePrefix = exactToken + "=";
-                    string boundName = GetBoundVariableName(parameter);
-                    string displayName = parameter.CliName ?? parameter.Name;
-                    string valueLocalName = boundName + "Value";
-
-                    builder.Append("                if (current.StartsWith(")
-                        .Append(ToLiteral(inlinePrefix))
-                        .AppendLine(", global::System.StringComparison.OrdinalIgnoreCase))");
-                    builder.AppendLine("                {");
-                    builder.Append("                    string ").Append(valueLocalName).Append(" = current.Substring(")
-                        .Append(inlinePrefix.Length.ToString(CultureInfo.InvariantCulture)).AppendLine(");");
-                    builder.Append("                    if (global::System.String.IsNullOrWhiteSpace(").Append(valueLocalName).AppendLine("))");
-                    builder.Append("                        throw new global::System.ArgumentException(")
-                        .Append(ToLiteral($"The --{optionName} option requires a non-empty value.")).AppendLine(");");
-                    builder.Append("                    ").Append(boundName).Append(" = ")
-                        .Append(GetFastCliParseExpression(parameter, valueLocalName, displayName))
-                        .AppendLine(";");
-                    if (parameter.Required)
-                        builder.Append("                    ").Append(boundName).AppendLine("Set = true;");
-                    builder.AppendLine("                    continue;");
-                    builder.AppendLine("                }");
-                }
-            }
-
-            builder.Append("                throw new global::System.ArgumentException(")
-                .Append(ToLiteral($"Unknown option '{{current}}' for command '{commandDisplay}'."))
-                .AppendLine(".Replace(\"{current}\", current));");
-            builder.AppendLine("            }");
-        }
-
-        if (argumentParameters.Length > 0)
-        {
-            builder.AppendLine("            switch (argumentIndex)");
-            builder.AppendLine("            {");
-            foreach (ParameterCandidate parameter in argumentParameters)
-            {
-                string boundName = GetBoundVariableName(parameter);
-                string displayName = parameter.CliName ?? parameter.Name;
-                builder.Append("                case ")
-                    .Append(parameter.Position!.Value.ToString(CultureInfo.InvariantCulture))
-                    .AppendLine(":");
-                builder.Append("                    ").Append(boundName).Append(" = ")
-                    .Append(GetFastCliParseExpression(parameter, "current", displayName)).AppendLine(";");
-                if (parameter.Required)
-                    builder.Append("                    ").Append(boundName).AppendLine("Set = true;");
-                builder.AppendLine("                    argumentIndex++;");
-                builder.AppendLine("                    continue;");
-            }
-
-            builder.AppendLine("                default:");
-            builder.Append("                    throw new global::System.ArgumentException(")
-                .Append(ToLiteral($"Unexpected argument '{{current}}' for command '{commandDisplay}'."))
-                .AppendLine(".Replace(\"{current}\", current));");
-            builder.AppendLine("            }");
-        }
-        else
-        {
-            builder.Append("            throw new global::System.ArgumentException(")
-                .Append(ToLiteral($"Unexpected argument '{{current}}' for command '{commandDisplay}'."))
-                .AppendLine(".Replace(\"{current}\", current));");
-        }
-
-        builder.AppendLine("        }");
-
-        foreach (ParameterCandidate parameter in operation.Parameters.Where(static parameter => parameter.Required))
-        {
-            string boundName = GetBoundVariableName(parameter);
-            switch (parameter.Source)
-            {
-                case ParameterSourceCandidate.Argument:
-                    builder.Append("        if (!").Append(boundName).AppendLine("Set)");
-                    builder.Append("            throw new global::System.ArgumentException(")
-                        .Append(ToLiteral($"Missing required argument '{parameter.CliName ?? parameter.Name}'."))
-                        .AppendLine(");");
-                    break;
-                case ParameterSourceCandidate.Option:
-                    builder.Append("        if (!").Append(boundName).AppendLine("Set)");
-                    builder.Append("            throw new global::System.ArgumentException(")
-                        .Append(ToLiteral($"Missing required --{parameter.CliName ?? parameter.Name} option."))
-                        .AppendLine(");");
-                    break;
-            }
-        }
-
-        foreach (ParameterCandidate parameter in operation.Parameters)
-        {
-            if (parameter.Source == ParameterSourceCandidate.CancellationToken)
-            {
-                builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(GetBoundVariableName(parameter))
-                    .AppendLine(" = cancellationToken;");
-            }
-            else if (parameter.Source == ParameterSourceCandidate.Service)
-            {
-                builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(GetBoundVariableName(parameter))
-                    .Append(" = global::Manifold.Cli.CliBinding.GetRequiredService<").Append(parameter.ParameterTypeName)
-                    .AppendLine(">(services);");
-            }
-        }
-
-        string invocationExpression;
-        if (operation.InvocationKind == InvocationKind.InstanceOperation)
-        {
-            AppendRequestBinding(builder, operation, "__request", static parameter => GetBoundVariableName(parameter));
-            builder.Append("        ").Append(operation.DeclaringTypeName).Append(" __operation = global::Manifold.Cli.CliBinding.GetRequiredServiceOrThrow<")
-                .Append(operation.DeclaringTypeName).AppendLine(">(services);");
-            invocationExpression = "__operation." + operation.MethodName + "(__request, global::Manifold.OperationContext.ForCli(" +
-                                   ToLiteral(operation.OperationId) +
-                                   ", services, cancellationToken: cancellationToken))";
-        }
-        else
-        {
-            invocationExpression = operation.DeclaringTypeName + "." + operation.MethodName + "(" +
-                                   string.Join(", ", operation.Parameters.Select(static parameter => GetBoundVariableName(parameter))) + ")";
-        }
-
-        switch (operation.ReturnKind)
-        {
-            case MethodReturnKind.Void:
-                builder.Append("        ").Append(invocationExpression).AppendLine(";");
-                builder.AppendLine("        return global::System.Threading.Tasks.ValueTask.FromResult(global::Manifold.Cli.FastCliInvocationResult.None);");
-                break;
-            case MethodReturnKind.Value:
-                builder.Append("        ").Append(operation.ResultTypeName).Append(" result = ").Append(invocationExpression).AppendLine(";");
-                AppendFastCliResultReturn(builder, operation, wrapInValueTask: true);
-                break;
-            case MethodReturnKind.Task:
-            case MethodReturnKind.ValueTask:
-                builder.Append("        await ").Append(invocationExpression).AppendLine(".ConfigureAwait(false);");
-                builder.AppendLine("        return global::Manifold.Cli.FastCliInvocationResult.None;");
-                break;
-            case MethodReturnKind.TaskOfT:
-            case MethodReturnKind.ValueTaskOfT:
-                builder.Append("        ").Append(operation.ResultTypeName).Append(" result = await ").Append(invocationExpression)
-                    .AppendLine(".ConfigureAwait(false);");
-                AppendFastCliResultReturn(builder, operation, wrapInValueTask: false);
-                break;
-            default:
-                throw new InvalidOperationException("Unsupported return kind.");
-        }
-
-        builder.AppendLine("    }");
-        builder.AppendLine();
+        LegacyJsonElement,
+        JsonElement,
+        Utf8
     }
 
-    private static void AppendMcpInvokerMethod(StringBuilder builder, OperationCandidate operation)
+    private static void AppendMcpInvokerMethod(StringBuilder builder, OperationCandidate operation, McpInput input)
     {
         string methodBaseName = GetOperationMethodBaseName(operation.OperationId);
         builder.Append("    private static ");
@@ -1679,8 +1661,7 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         builder.AppendLine("        global::System.Threading.CancellationToken cancellationToken)");
         builder.AppendLine("    {");
 
-        AppendMcpArgumentObjectInitialization(builder, operation);
-        AppendMcpInvokerParameterBindings(builder, operation);
+        AppendMcpBindings(builder, operation, input);
 
         string invocationExpression;
         if (operation.InvocationKind == InvocationKind.InstanceOperation)
@@ -1727,21 +1708,24 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         builder.AppendLine();
     }
 
-    private static void AppendFastMcpInvokerMethod(StringBuilder builder, OperationCandidate operation)
+    private static void AppendFastMcpInvokerMethod(StringBuilder builder, OperationCandidate operation, McpInput input)
     {
+        bool utf8 = input == McpInput.Utf8;
         string methodBaseName = GetOperationMethodBaseName(operation.OperationId);
+        bool sync = CanUseFastSyncMcpInvoker(operation);
+        const string taskType = "global::System.Threading.Tasks.ValueTask<global::Manifold.Mcp.FastMcpInvocationResult>";
         builder.Append("    private static ");
-        builder.Append(operation.ReturnKind is MethodReturnKind.TaskOfT or MethodReturnKind.ValueTaskOfT or MethodReturnKind.Task or MethodReturnKind.ValueTask
-            ? "async "
-            : string.Empty);
-        builder.AppendLine("global::System.Threading.Tasks.ValueTask<global::Manifold.Mcp.FastMcpInvocationResult> Invoke" + methodBaseName + "FastAsync(");
-        builder.AppendLine("        global::System.Text.Json.JsonElement? arguments,");
+        builder.Append(sync ? "global::Manifold.Mcp.FastMcpInvocationResult" : taskType)
+            .Append(" Invoke").Append(methodBaseName)
+            .AppendLine(utf8 ? "FastUtf8(" : sync ? "FastSync(" : "FastAsync(");
+        builder.AppendLine(utf8
+            ? "        global::System.ReadOnlySpan<byte> arguments,"
+            : "        global::System.Text.Json.JsonElement? arguments,");
         builder.AppendLine("        global::System.IServiceProvider? services,");
         builder.AppendLine("        global::System.Threading.CancellationToken cancellationToken)");
         builder.AppendLine("    {");
 
-        AppendMcpArgumentObjectInitialization(builder, operation);
-        AppendMcpInvokerParameterBindings(builder, operation);
+        AppendMcpBindings(builder, operation, input);
 
         string invocationExpression;
         if (operation.InvocationKind == InvocationKind.InstanceOperation)
@@ -1759,79 +1743,7 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
                                    string.Join(", ", operation.Parameters.Select(static parameter => GetBoundVariableName(parameter))) + ")";
         }
 
-        switch (operation.ReturnKind)
-        {
-            case MethodReturnKind.Void:
-                builder.Append("        ").Append(invocationExpression).AppendLine(";");
-                builder.AppendLine("        return global::System.Threading.Tasks.ValueTask.FromResult(global::Manifold.Mcp.FastMcpInvocationResult.None);");
-                break;
-            case MethodReturnKind.Value:
-                builder.Append("        ").Append(operation.ResultTypeName).Append(" result = ").Append(invocationExpression).AppendLine(";");
-                AppendFastMcpResultReturn(builder, operation, wrapInValueTask: true);
-                break;
-            case MethodReturnKind.Task:
-            case MethodReturnKind.ValueTask:
-                builder.Append("        await ").Append(invocationExpression).AppendLine(".ConfigureAwait(false);");
-                builder.AppendLine("        return global::Manifold.Mcp.FastMcpInvocationResult.None;");
-                break;
-            case MethodReturnKind.TaskOfT:
-            case MethodReturnKind.ValueTaskOfT:
-                builder.Append("        ").Append(operation.ResultTypeName).Append(" result = await ").Append(invocationExpression)
-                    .AppendLine(".ConfigureAwait(false);");
-                AppendFastMcpResultReturn(builder, operation, wrapInValueTask: false);
-                break;
-            default:
-                throw new InvalidOperationException("Unsupported fast MCP invoker return kind.");
-        }
-
-        builder.AppendLine("    }");
-        builder.AppendLine();
-    }
-
-    private static void AppendFastSyncMcpInvokerMethod(StringBuilder builder, OperationCandidate operation)
-    {
-        string methodBaseName = GetOperationMethodBaseName(operation.OperationId);
-        builder.AppendLine("    private static global::Manifold.Mcp.FastMcpInvocationResult Invoke" + methodBaseName + "FastSync(");
-        builder.AppendLine("        global::System.Text.Json.JsonElement? arguments,");
-        builder.AppendLine("        global::System.IServiceProvider? services,");
-        builder.AppendLine("        global::System.Threading.CancellationToken cancellationToken)");
-        builder.AppendLine("    {");
-
-        AppendMcpArgumentObjectInitialization(builder, operation);
-        AppendMcpInvokerParameterBindings(builder, operation);
-
-        string invocationExpression;
-        if (operation.InvocationKind == InvocationKind.InstanceOperation)
-        {
-            AppendRequestBinding(builder, operation, "__request", static parameter => GetBoundVariableName(parameter));
-            builder.Append("        ").Append(operation.DeclaringTypeName).Append(" __operation = global::Manifold.Mcp.McpBinding.GetRequiredServiceOrThrow<")
-                .Append(operation.DeclaringTypeName).AppendLine(">(services);");
-            invocationExpression = "__operation." + operation.MethodName + "(__request, global::Manifold.OperationContext.ForMcp(" +
-                                   ToLiteral(operation.OperationId) +
-                                   ", services, cancellationToken: cancellationToken))";
-        }
-        else
-        {
-            invocationExpression = operation.DeclaringTypeName + "." + operation.MethodName + "(" +
-                                   string.Join(", ", operation.Parameters.Select(static parameter => GetBoundVariableName(parameter))) + ")";
-        }
-
-        switch (operation.ReturnKind)
-        {
-            case MethodReturnKind.Void:
-                builder.Append("        ").Append(invocationExpression).AppendLine(";");
-                builder.AppendLine("        return global::Manifold.Mcp.FastMcpInvocationResult.None;");
-                break;
-            case MethodReturnKind.Value:
-                builder.Append("        ").Append(operation.ResultTypeName).Append(" result = ").Append(invocationExpression).AppendLine(";");
-                AppendFastMcpResultReturn(builder, operation, wrapInValueTask: false);
-                break;
-            default:
-                throw new InvalidOperationException("Unsupported fast sync MCP invoker return kind.");
-        }
-
-        builder.AppendLine("    }");
-        builder.AppendLine();
+        AppendFastReturn(builder, operation, invocationExpression, cli: false, emitHelpers: !utf8);
     }
 
     private static void AppendMcpToolMethod(StringBuilder builder, OperationCandidate operation)
@@ -1916,90 +1828,117 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         builder.AppendLine();
     }
 
-    private static void AppendMcpSwitchDispatch(
-        StringBuilder builder,
-        IEnumerable<OperationCandidate> operations,
-        string invocationFormat,
-        string defaultAssignment)
+    private static void AppendMcpBindings(StringBuilder builder, OperationCandidate operation, McpInput input)
     {
-        builder.AppendLine("        switch (toolName)");
-        builder.AppendLine("        {");
-        foreach (OperationCandidate operation in operations.OrderBy(static operation => operation.McpToolName, StringComparer.Ordinal))
+        bool utf8 = input == McpInput.Utf8;
+        string[] names = operation.Parameters
+            .Where(static p => p.Source is ParameterSourceCandidate.Argument or ParameterSourceCandidate.Option)
+            .Select(static p => p.McpName ?? p.Name)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+        if (utf8 || names.Length > 1)
         {
-            builder.Append("            case ")
-                .Append(ToLiteral(operation.McpToolName!))
-                .AppendLine(":");
-            builder.Append("                ")
-                .Append(string.Format(CultureInfo.InvariantCulture, invocationFormat, GetOperationMethodBaseName(operation.OperationId)))
-                .AppendLine();
-            builder.AppendLine("                return true;");
+            AppendMcpPropertyScan(builder, names, utf8);
+        }
+        else if (names.Length == 1)
+        {
+            builder.AppendLine("        bool __has0 = global::Manifold.Mcp.McpBinding.TryGetProperty(arguments, " +
+                               GetUtf8Literal(names[0]) + ", out global::System.Text.Json.JsonElement __arg0);");
         }
 
-        builder.AppendLine("            default:");
-        builder.Append("                ").Append(defaultAssignment).AppendLine();
-        builder.AppendLine("                return false;");
-        builder.AppendLine("        }");
-    }
-
-    private static void AppendMcpArgumentObjectInitialization(StringBuilder builder, OperationCandidate operation)
-    {
-        bool hasBindableParameters = operation.Parameters.Any(static parameter =>
-            parameter.Source is ParameterSourceCandidate.Argument or ParameterSourceCandidate.Option);
-        if (!hasBindableParameters)
-            return;
-
-        builder.AppendLine("        bool __uops_internal_mcpHasArgumentObject = global::Manifold.Mcp.McpBinding.TryGetObject(arguments, out global::System.Text.Json.JsonElement __uops_internal_mcpArgumentObject);");
-        builder.AppendLine();
-    }
-
-    private static void AppendMcpInvokerParameterBindings(StringBuilder builder, OperationCandidate operation)
-    {
         foreach (ParameterCandidate parameter in operation.Parameters)
         {
-            AppendMcpInvokerParameterBinding(builder, parameter);
+            string bound = GetBoundVariableName(parameter);
+            string type = parameter.ParameterTypeName;
+            if (parameter.Source == ParameterSourceCandidate.CancellationToken)
+            {
+                builder.Append("        ").Append(type).Append(' ').Append(bound).AppendLine(" = cancellationToken;");
+                continue;
+            }
+
+            if (parameter.Source == ParameterSourceCandidate.Service)
+            {
+                builder.Append("        ").Append(type).Append(' ').Append(bound)
+                    .Append(" = global::Manifold.Mcp.McpBinding.GetRequiredService<").Append(type).AppendLine(">(services);");
+                continue;
+            }
+
+            string name = parameter.McpName ?? parameter.Name;
+            string index = Array.IndexOf(names, name).ToString(CultureInfo.InvariantCulture);
+            string missing = utf8 ? "__arg" + index + ".IsEmpty" : "!__has" + index;
+            if (parameter.Required)
+            {
+                builder.Append("        if (").Append(missing).AppendLine(")");
+                builder.Append("            throw new global::System.ArgumentException(")
+                    .Append(ToLiteral($"Missing required MCP argument '{name}'.")).AppendLine(");");
+            }
+
+            builder.Append("        ").Append(type).Append(' ').Append(bound).Append(" = ");
+            if (!parameter.Required)
+                builder.Append(missing).Append(" ? default! : ");
+            builder.Append(GetFastMcpParseExpression(parameter, "__arg" + index, name, input)).AppendLine(";");
         }
     }
 
-    private static void AppendMcpInvokerParameterBinding(StringBuilder builder, ParameterCandidate parameter)
+    private static void AppendMcpPropertyScan(StringBuilder builder, string[] names, bool utf8)
     {
-        string boundName = GetBoundVariableName(parameter);
-        string displayName = parameter.McpName ?? parameter.Name;
-        switch (parameter.Source)
+        for (int i = 0; i < names.Length; i++)
         {
-            case ParameterSourceCandidate.CancellationToken:
-                builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(boundName)
-                    .AppendLine(" = cancellationToken;");
-                break;
-            case ParameterSourceCandidate.Service:
-                builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(boundName)
-                    .Append(" = global::Manifold.Mcp.McpBinding.GetRequiredService<").Append(parameter.ParameterTypeName)
-                    .AppendLine(">(services);");
-                break;
-            case ParameterSourceCandidate.Argument:
-            case ParameterSourceCandidate.Option:
-                if (parameter.Required)
-                {
-                    builder.Append("        if (!__uops_internal_mcpHasArgumentObject || !__uops_internal_mcpArgumentObject.TryGetProperty(")
-                        .Append(GetUtf8Literal(displayName)).Append(", out global::System.Text.Json.JsonElement ").Append(boundName).AppendLine("Element))");
-                    builder.Append("            throw new global::System.ArgumentException(")
-                        .Append(ToLiteral($"Missing required MCP argument '{displayName}'.")).AppendLine(");");
-                    builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(boundName).Append(" = ")
-                        .Append(GetFastMcpParseExpression(parameter, boundName + "Element", displayName)).AppendLine(";");
-                }
-                else
-                {
-                    builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(boundName)
-                        .Append(" = ").Append(GetFastCliDefaultExpression(parameter.ParameterTypeName)).AppendLine(";");
-                    builder.Append("        if (__uops_internal_mcpHasArgumentObject && __uops_internal_mcpArgumentObject.TryGetProperty(").Append(GetUtf8Literal(displayName))
-                        .Append(", out global::System.Text.Json.JsonElement ").Append(boundName).AppendLine("Element))");
-                    builder.Append("            ").Append(boundName).Append(" = ")
-                        .Append(GetFastMcpParseExpression(parameter, boundName + "Element", displayName)).AppendLine(";");
-                }
-
-                break;
-            default:
-                throw new InvalidOperationException("Unsupported MCP parameter source.");
+            string index = i.ToString(CultureInfo.InvariantCulture);
+            if (!utf8)
+                builder.Append("        bool __has").Append(index).AppendLine(" = false;");
+            builder.Append(utf8 ? "        global::System.ReadOnlySpan<byte>" : "        global::System.Text.Json.JsonElement")
+                .Append(" __arg").Append(index).AppendLine(" = default;");
         }
+
+        if (utf8)
+        {
+            builder.AppendLine("        var __reader = new global::Manifold.Mcp.McpUtf8Arguments(arguments);");
+            builder.AppendLine("        while (__reader.ReadProperty())");
+        }
+        else
+        {
+            builder.AppendLine("        if (global::Manifold.Mcp.McpBinding.TryGetObject(arguments, out var __object))");
+            builder.AppendLine("        {");
+            builder.AppendLine("            foreach (var __property in __object.EnumerateObject())");
+        }
+
+        string indent = utf8 ? "        " : "            ";
+        builder.Append(indent).AppendLine("{");
+        if (!utf8)
+            builder.AppendLine("                var __name = global::System.Runtime.InteropServices.JsonMarshal.GetRawUtf8PropertyName(__property);");
+        for (int i = 0; i < names.Length; i++)
+        {
+            string index = i.ToString(CultureInfo.InvariantCulture);
+            string literal = GetUtf8Literal(names[i]);
+            builder.Append(indent).Append("    if (");
+            if (utf8)
+                builder.Append("__reader.NameEquals(").Append(literal).AppendLine("))");
+            else if (names[i].IndexOf('\\') >= 0)
+                builder.Append("__property.NameEquals(").Append(literal).AppendLine("))");
+            else
+            {
+                // An escaped representation is always longer than its decoded name.
+                string length = Encoding.UTF8.GetByteCount(names[i]).ToString(CultureInfo.InvariantCulture);
+                builder.Append("global::System.MemoryExtensions.SequenceEqual<byte>(__name, ").Append(literal)
+                    .Append(") || (__name.Length > ").Append(length).Append(" && __property.NameEquals(")
+                    .Append(literal).AppendLine(")))");
+            }
+            builder.Append(indent).AppendLine("    {");
+            if (!utf8)
+                builder.Append(indent).Append("        __has").Append(index).AppendLine(" = true;");
+            builder.Append(indent).Append("        __arg").Append(index)
+                .AppendLine(utf8 ? " = __reader.ReadValue();" : " = __property.Value;");
+            builder.Append(indent).AppendLine("        continue;");
+            builder.Append(indent).AppendLine("    }");
+        }
+
+        if (utf8)
+            builder.AppendLine("            __reader.ReadValue();");
+        else
+            builder.AppendLine("            }");
+        builder.AppendLine("        }");
     }
 
     private static void AppendMcpToolDescriptor(StringBuilder builder, OperationCandidate operation)
@@ -2142,51 +2081,27 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         builder.AppendLine(";");
     }
 
-    private static void AppendFastCliResultReturn(StringBuilder builder, OperationCandidate operation, bool wrapInValueTask)
+    private static void AppendFastCliResultReturn(StringBuilder builder, OperationCandidate operation)
     {
         if (!string.IsNullOrWhiteSpace(operation.FormatterTypeName))
         {
             builder.Append("        ").Append(operation.FormatterTypeName).Append(" formatter = global::Manifold.Cli.CliBinding.GetRequiredServiceOrThrow<")
                 .Append(operation.FormatterTypeName).AppendLine(">(services);");
-            AppendFastCliResultExpressionPrefix(builder, wrapInValueTask);
-            builder.Append("global::Manifold.Cli.FastCliInvocationResult.FromText(formatter.FormatText(result, global::Manifold.OperationContext.ForCli(")
+            builder.Append("        return global::Manifold.Cli.FastCliInvocationResult.FromText(formatter.FormatText(result, global::Manifold.OperationContext.ForCli(")
                 .Append(ToLiteral(operation.OperationId))
-                .Append(", services, cancellationToken: cancellationToken)))");
-            AppendFastCliResultExpressionSuffix(builder, wrapInValueTask);
-            return;
+                .AppendLine(", services, cancellationToken: cancellationToken)));");
         }
-
-        if (TryGetFastCliResultFactory(operation.ResultTypeName, out string? factoryMethodName))
+        else if (TryGetFastResultFactory(operation.ResultTypeName, out string? factory))
         {
-            AppendFastCliResultExpressionPrefix(builder, wrapInValueTask);
-            builder.Append("global::Manifold.Cli.FastCliInvocationResult.")
-                .Append(factoryMethodName)
-                .Append("(result)");
-            AppendFastCliResultExpressionSuffix(builder, wrapInValueTask);
-            return;
+            builder.Append("        return global::Manifold.Cli.FastCliInvocationResult.").Append(factory).AppendLine("(result);");
         }
-
-        AppendFastCliResultExpressionPrefix(builder, wrapInValueTask);
-        builder.Append("global::Manifold.Cli.FastCliInvocationResult.FromText(global::Manifold.Cli.CliBinding.FormatDefaultText(result))");
-        AppendFastCliResultExpressionSuffix(builder, wrapInValueTask);
+        else
+        {
+            builder.AppendLine("        return global::Manifold.Cli.FastCliInvocationResult.FromText(global::Manifold.Cli.CliBinding.FormatDefaultText(result));");
+        }
     }
 
-    private static void AppendFastCliResultExpressionPrefix(StringBuilder builder, bool wrapInValueTask)
-    {
-        builder.Append("        return ");
-        if (wrapInValueTask)
-            builder.Append("global::System.Threading.Tasks.ValueTask.FromResult(");
-    }
-
-    private static void AppendFastCliResultExpressionSuffix(StringBuilder builder, bool wrapInValueTask)
-    {
-        if (wrapInValueTask)
-            builder.Append(')');
-
-        builder.AppendLine(";");
-    }
-
-    private static bool TryGetFastCliResultFactory(string resultTypeName, out string? factoryMethodName)
+    private static bool TryGetFastResultFactory(string resultTypeName, out string? factoryMethodName)
     {
         factoryMethodName = resultTypeName switch
         {
@@ -2230,59 +2145,20 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         builder.AppendLine(";");
     }
 
-    private static void AppendFastMcpResultReturn(StringBuilder builder, OperationCandidate operation, bool wrapInValueTask)
+    private static void AppendFastMcpResultReturn(StringBuilder builder, OperationCandidate operation)
     {
-        if (TryGetFastMcpResultFactory(operation.ResultTypeName, out string? factoryMethodName))
+        if (TryGetFastResultFactory(operation.ResultTypeName, out string? factory))
         {
-            AppendFastMcpResultExpressionPrefix(builder, wrapInValueTask);
-            builder.Append("global::Manifold.Mcp.FastMcpInvocationResult.")
-                .Append(factoryMethodName)
-                .Append("(result)");
-            AppendFastMcpResultExpressionSuffix(builder, wrapInValueTask);
-            return;
+            builder.Append("        return global::Manifold.Mcp.FastMcpInvocationResult.").Append(factory).AppendLine("(result);");
         }
-
-        AppendFastMcpResultExpressionPrefix(builder, wrapInValueTask);
-        builder.Append("global::Manifold.Mcp.FastMcpInvocationResult.FromStructured(result, typeof(")
-            .Append(operation.ResultTypeName)
-            .Append("))");
-        AppendFastMcpResultExpressionSuffix(builder, wrapInValueTask);
-    }
-
-    private static void AppendFastMcpResultExpressionPrefix(StringBuilder builder, bool wrapInValueTask)
-    {
-        builder.Append("        return ");
-        if (wrapInValueTask)
-            builder.Append("global::System.Threading.Tasks.ValueTask.FromResult(");
-    }
-
-    private static void AppendFastMcpResultExpressionSuffix(StringBuilder builder, bool wrapInValueTask)
-    {
-        if (wrapInValueTask)
-            builder.Append(')');
-
-        builder.AppendLine(";");
-    }
-
-    private static bool TryGetFastMcpResultFactory(string resultTypeName, out string? factoryMethodName)
-    {
-        factoryMethodName = resultTypeName switch
+        else
         {
-            "string" or "global::System.String" => "FromText",
-            "bool" or "global::System.Boolean" => "FromBoolean",
-            "int" or "global::System.Int32" => "FromNumber",
-            "long" or "global::System.Int64" => "FromLargeNumber",
-            "double" or "global::System.Double" => "FromRealNumber",
-            "decimal" or "global::System.Decimal" => "FromPreciseNumber",
-            "global::System.Guid" => "FromIdentifier",
-            "global::System.DateTimeOffset" => "FromTimestamp",
-            _ => null
-        };
-
-        return factoryMethodName is not null;
+            builder.Append("        return global::Manifold.Mcp.FastMcpInvocationResult.FromStructured(result, typeof(")
+                .Append(operation.ResultTypeName).AppendLine("));");
+        }
     }
 
-    private static void AppendCliParameterBinding(StringBuilder builder, ParameterCandidate parameter)
+    private static void AppendCliParameterBinding(StringBuilder builder, ParameterCandidate parameter, bool supportsSpanBinding)
     {
         string boundName = GetBoundVariableName(parameter);
         switch (parameter.Source)
@@ -2297,54 +2173,50 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
                     .AppendLine(">(services);");
                 break;
             case ParameterSourceCandidate.Argument:
-                if (parameter.Required)
-                {
-                    string cliDisplayName = parameter.CliName ?? parameter.Name;
-                    builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(boundName)
-                        .Append(" = (").Append(parameter.ParameterTypeName).Append(")global::Manifold.Cli.CliBinding.ConvertValue(typeof(")
-                        .Append(parameter.ParameterTypeName).Append("), global::Manifold.Cli.CliBinding.GetRequiredArgument(arguments, ")
-                        .Append(parameter.Position!.Value.ToString(CultureInfo.InvariantCulture)).Append(", ")
-                        .Append(ToLiteral(cliDisplayName)).Append("), ").Append(ToLiteral(cliDisplayName)).AppendLine(")!;");
-                }
-                else
-                {
-                    string cliDisplayName = parameter.CliName ?? parameter.Name;
-                    builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(boundName).Append(" = arguments.Count > ")
-                        .Append(parameter.Position!.Value.ToString(CultureInfo.InvariantCulture))
-                        .Append(" ? (").Append(parameter.ParameterTypeName)
-                        .Append(")global::Manifold.Cli.CliBinding.ConvertValue(typeof(").Append(parameter.ParameterTypeName)
-                        .Append("), arguments[").Append(parameter.Position!.Value.ToString(CultureInfo.InvariantCulture)).Append("], ")
-                        .Append(ToLiteral(cliDisplayName)).AppendLine(")! : default!;");
-                }
-
-                break;
             case ParameterSourceCandidate.Option:
-                string cliOptionName = parameter.CliName ?? parameter.Name;
-                builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(boundName);
-                if (parameter.Required)
+                string displayName = parameter.CliName ?? parameter.Name;
+                string literal = ToLiteral(displayName);
+                string text = boundName + "Text";
+                if (parameter.Source == ParameterSourceCandidate.Argument)
                 {
-                    builder.Append(" = global::Manifold.Cli.CliBinding.TryFindOptionValue(options, ")
-                        .Append(ToLiteral(cliOptionName)).Append(", ")
-                        .Append(GetStringArrayExpression(parameter.Aliases))
-                        .Append(", out string? ").Append(boundName).Append("Text) ? (")
-                        .Append(parameter.ParameterTypeName)
-                        .Append(")global::Manifold.Cli.CliBinding.ConvertValue(typeof(").Append(parameter.ParameterTypeName)
-                        .Append("), ").Append(boundName).Append("Text!, ").Append(ToLiteral(cliOptionName))
-                        .Append(")! : throw new global::System.ArgumentException(")
-                        .Append(ToLiteral($"Missing required --{cliOptionName} option.")).AppendLine(");");
+                    string index = parameter.Position!.Value.ToString(CultureInfo.InvariantCulture);
+                    builder.Append("        string? ").Append(text).Append(" = ");
+                    if (parameter.Required)
+                    {
+                        builder.Append("global::Manifold.Cli.CliBinding.GetRequiredArgument(arguments, ")
+                            .Append(index).Append(", ").Append(literal).AppendLine(");");
+                    }
+                    else
+                    {
+                        builder.Append("arguments.Count > ").Append(index).Append(" ? arguments[").Append(index).AppendLine("] : null;");
+                    }
                 }
                 else
                 {
-                    builder.Append(" = global::Manifold.Cli.CliBinding.TryFindOptionValue(options, ")
-                        .Append(ToLiteral(cliOptionName)).Append(", ")
-                        .Append(GetStringArrayExpression(parameter.Aliases))
-                        .Append(", out string? ").Append(boundName).Append("Text) ? (")
-                        .Append(parameter.ParameterTypeName)
-                        .Append(")global::Manifold.Cli.CliBinding.ConvertValue(typeof(").Append(parameter.ParameterTypeName)
-                        .Append("), ").Append(boundName).Append("Text!, ").Append(ToLiteral(cliOptionName))
-                        .AppendLine(")! : default;");
+                    // Emit the alias checks directly instead of allocating a string[]
+                    // for each call through ICliInvoker.
+                    builder.Append("        bool ").Append(boundName).Append("Found = global::Manifold.Cli.CliBinding.TryFindOptionValue(options, ")
+                        .Append(literal).Append(", null, out string? ").Append(text).Append(')');
+                    foreach (string alias in GetCliOptionNames(parameter).Skip(1))
+                        builder.Append(" || options.TryGetValue(").Append(ToLiteral(alias)).Append(", out ").Append(text).Append(')');
+                    builder.AppendLine(";");
+                    if (parameter.Required)
+                    {
+                        builder.Append("        if (!").Append(boundName).AppendLine("Found)");
+                        builder.Append("            throw new global::System.ArgumentException(")
+                            .Append(ToLiteral($"Missing required --{displayName} option.")).AppendLine(");");
+                    }
                 }
 
+                string parse = IsFastCliParameterSupported(parameter)
+                    ? GetFastCliParseExpression(parameter, text + "!", displayName, supportsSpanBinding)
+                    : "(" + parameter.ParameterTypeName + ")global::Manifold.Cli.CliBinding.ConvertValue(typeof(" +
+                      parameter.ParameterTypeName + "), " + text + "!, " + literal + ")!";
+                builder.Append("        ").Append(parameter.ParameterTypeName).Append(' ').Append(boundName).Append(" = ");
+                if (!parameter.Required)
+                    builder.Append(parameter.Source == ParameterSourceCandidate.Argument ? text + " is null" : "!" + boundName + "Found")
+                        .Append(" ? default! : ");
+                builder.Append(parse).AppendLine(";");
                 break;
             default:
                 throw new InvalidOperationException("Unsupported CLI parameter source.");
@@ -2368,9 +2240,22 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         {
             ParameterSourceCandidate.Service => true,
             ParameterSourceCandidate.CancellationToken => true,
-            ParameterSourceCandidate.Argument or ParameterSourceCandidate.Option => TryGetFastCliParserMethod(parameter.ParameterTypeName, out _),
+            ParameterSourceCandidate.Argument or ParameterSourceCandidate.Option => parameter.IsEnum ||
+                TryGetFastCliParserMethod(parameter.ParameterTypeName, out _) || TryGetArrayElement(parameter.ParameterTypeName, out _),
             _ => false
         };
+    }
+
+    private static bool TryGetArrayElement(string type, out string? element)
+    {
+        element = null;
+        if (!type.EndsWith("[]", StringComparison.Ordinal))
+            return false;
+
+        element = type.Substring(0, type.Length - 2);
+        return GetUnderlyingTypeName(element) == element &&
+               TryGetFastCliParserMethod(element, out string? parser) &&
+               parser is not ("identity" or "ParseUri");
     }
 
     private static IEnumerable<string> GetCliOptionNames(ParameterCandidate parameter)
@@ -2407,27 +2292,90 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
                string.Equals(typeName, "global::System.DateTimeOffset", StringComparison.Ordinal);
     }
 
-    private static string GetFastCliParseExpression(ParameterCandidate parameter, string valueExpression, string displayName)
+    private static string GetFastCliParseExpression(
+        ParameterCandidate parameter, string valueExpression, string displayName, bool supportsSpanBinding, bool inline = false)
     {
-        if (!TryGetFastCliParserMethod(parameter.ParameterTypeName, out string? parserMethod))
-            throw new InvalidOperationException($"The fast CLI invoker does not support parameter type '{parameter.ParameterTypeName}'.");
-
-        return string.Equals(parserMethod, "identity", StringComparison.Ordinal)
-            ? valueExpression
-            : "global::Manifold.Cli.CliBinding." + parserMethod + "(" + valueExpression + ", " + ToLiteral(displayName) + ")";
-    }
-
-    private static string GetFastMcpParseExpression(ParameterCandidate parameter, string valueExpression, string displayName)
-    {
-        if (TryGetFastCliParserMethod(parameter.ParameterTypeName, out string? parserMethod))
+        if (!supportsSpanBinding)
         {
-            return string.Equals(parserMethod, "identity", StringComparison.Ordinal)
-                ? "global::Manifold.Mcp.McpBinding.ParseString(" + valueExpression + ", " + ToLiteral(displayName) + ")"
-                : "global::Manifold.Mcp.McpBinding." + parserMethod + "(" + valueExpression + ", " + ToLiteral(displayName) + ")";
+            if (inline)
+            {
+                valueExpression += ".ToString()";
+                inline = false;
+            }
+
+            if (parameter.IsEnum || TryGetArrayElement(parameter.ParameterTypeName, out _))
+                return "(" + parameter.ParameterTypeName + ")global::Manifold.Cli.CliBinding.ConvertValue(typeof(" +
+                       parameter.ParameterTypeName + "), " + valueExpression + ", " + ToLiteral(displayName) + ")!";
         }
 
-        return "(" + parameter.ParameterTypeName + ")global::Manifold.Mcp.McpBinding.ConvertValue(typeof(" +
-               parameter.ParameterTypeName + "), " + valueExpression + ", " + ToLiteral(displayName) + ")!";
+        if (TryGetArrayElement(parameter.ParameterTypeName, out string? element))
+            return "global::Manifold.Cli.CliBinding.ParseArray<" + element + ">(" + valueExpression + ", " + ToLiteral(displayName) + ")";
+
+        string typeName = GetUnderlyingTypeName(parameter.ParameterTypeName);
+        string parse;
+        if (parameter.IsEnum)
+        {
+            parse = "global::Manifold.Cli.CliBinding.ParseEnum<" + typeName + ">(" + valueExpression + ", " + ToLiteral(displayName) + ")";
+        }
+        else
+        {
+            if (!TryGetFastCliParserMethod(typeName, out string? parserMethod))
+                throw new InvalidOperationException($"The fast CLI invoker does not support parameter type '{parameter.ParameterTypeName}'.");
+
+            if (parserMethod == "identity")
+                return inline ? valueExpression + ".ToString()" : valueExpression;
+
+            if (inline && parserMethod == "ParseUri")
+                valueExpression += ".ToString()";
+            else if (inline)
+                parserMethod = parserMethod == "ParseInt32" ? "ParseInt32Span" : "ParseValue<" + typeName + ">";
+
+            parse = "global::Manifold.Cli.CliBinding." + parserMethod + "(" + valueExpression + ", " + ToLiteral(displayName) + ")";
+        }
+
+        if (typeName == parameter.ParameterTypeName)
+            return parse;
+
+        return "global::System.MemoryExtensions.IsWhiteSpace(" + valueExpression + ") ? (" +
+               parameter.ParameterTypeName + ")null : " + parse;
+    }
+
+    private static string GetFastMcpParseExpression(
+        ParameterCandidate parameter, string valueExpression, string displayName, McpInput input)
+    {
+        bool utf8 = input == McpInput.Utf8;
+        string typeName = GetUnderlyingTypeName(parameter.ParameterTypeName);
+        if (input == McpInput.LegacyJsonElement && (parameter.IsEnum || TryGetArrayElement(typeName, out _)))
+            return "(" + parameter.ParameterTypeName + ")global::Manifold.Mcp.McpBinding.ConvertValue(typeof(" +
+                   parameter.ParameterTypeName + "), " + valueExpression + ", " + ToLiteral(displayName) + ")!";
+
+        string? method;
+        if (parameter.IsEnum)
+            method = "ParseEnum<" + typeName + ">";
+        else if (!TryGetFastCliParserMethod(typeName, out method))
+        {
+            if (TryGetArrayElement(typeName, out string? element) &&
+                TryGetFastCliParserMethod(element!, out string? parser) &&
+                parser is "ParseInt32" or "ParseInt64" or "ParseDecimal" or "ParseDouble")
+            {
+                string raw = utf8 ? valueExpression :
+                    "global::System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(" + valueExpression + ")";
+                return "global::Manifold.Mcp.McpUtf8Arguments.ParseNumberArray<" + element + ">(" + raw + ")!";
+            }
+
+            return "global::System.Text.Json.JsonSerializer.Deserialize<" + parameter.ParameterTypeName + ">(" +
+                   valueExpression + ")!";
+        }
+
+        string binding = utf8 ? "global::Manifold.Mcp.McpUtf8Arguments." : "global::Manifold.Mcp.McpBinding.";
+        string parse = binding + (method == "identity" ? "ParseString" : method) +
+                       "(" + valueExpression + ", " + ToLiteral(displayName) + ")";
+        if (typeName == parameter.ParameterTypeName)
+            return parse;
+
+        string test = utf8 ? binding + "IsNull(" + valueExpression + ")" :
+            valueExpression + ".ValueKind == global::System.Text.Json.JsonValueKind.Null";
+        return test + " ? (" + parameter.ParameterTypeName + ")null : " + parse;
     }
 
     private static string GetUtf8Literal(string text)
@@ -2435,17 +2383,20 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         return ToLiteral(text) + "u8";
     }
 
+    private static string GetUnderlyingTypeName(string typeName)
+    {
+        if (typeName.EndsWith("?", StringComparison.Ordinal))
+            return typeName.Substring(0, typeName.Length - 1);
+
+        const string prefix = "global::System.Nullable<";
+        return typeName.StartsWith(prefix, StringComparison.Ordinal) && typeName.EndsWith(">", StringComparison.Ordinal)
+            ? typeName.Substring(prefix.Length, typeName.Length - prefix.Length - 1)
+            : typeName;
+    }
+
     private static bool TryGetFastCliParserMethod(string typeName, out string? parserMethod)
     {
-        string normalizedTypeName = typeName;
-        if (normalizedTypeName.StartsWith("global::System.Nullable<", StringComparison.Ordinal) &&
-            normalizedTypeName.EndsWith(">", StringComparison.Ordinal))
-        {
-            normalizedTypeName = normalizedTypeName.Substring(
-                "global::System.Nullable<".Length,
-                normalizedTypeName.Length - "global::System.Nullable<".Length - 1);
-        }
-
+        string normalizedTypeName = GetUnderlyingTypeName(typeName);
         parserMethod = normalizedTypeName switch
         {
             "string" => "identity",
@@ -2701,7 +2652,8 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
             ImmutableArray<string>? aliases,
             string? cliName,
             string? mcpName,
-            string? requestPropertyName = null)
+            string? requestPropertyName = null,
+            bool isEnum = false)
         {
             Name = name;
             ParameterTypeName = parameterTypeName;
@@ -2713,6 +2665,7 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
             CliName = cliName;
             McpName = mcpName;
             RequestPropertyName = requestPropertyName;
+            IsEnum = isEnum;
         }
 
         public string Name { get; }
@@ -2725,6 +2678,7 @@ public sealed class OperationDescriptorGenerator : IIncrementalGenerator
         public string? CliName { get; }
         public string? McpName { get; }
         public string? RequestPropertyName { get; }
+        public bool IsEnum { get; }
     }
 
     private sealed class ParameterAnalysisResult

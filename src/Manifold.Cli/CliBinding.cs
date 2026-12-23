@@ -93,6 +93,88 @@ public static class CliBinding
         return commandTokens[index];
     }
 
+    // The regular JSON binder tolerates extra arguments and has its own
+    // option precedence. Only take the shortcut for an unambiguous shape.
+    public static bool IsPlainArgumentList(ReadOnlySpan<string> tokens, int start, int count)
+    {
+        if (tokens.Length != start + count)
+            return false;
+
+        foreach (string token in tokens[start..])
+        {
+            if (string.IsNullOrWhiteSpace(token) || IsLongOptionToken(token))
+                return false;
+        }
+
+        return true;
+    }
+
+    public static T ParseValue<T>(ReadOnlySpan<char> text, string displayName)
+        where T : ISpanParsable<T>
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
+        return ParseCore<T>(text, displayName);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static T ParseCore<T>(ReadOnlySpan<char> text, string displayName)
+        where T : ISpanParsable<T>
+    {
+        if (T.TryParse(text, CultureInfo.InvariantCulture, out T? parsed))
+            return parsed;
+
+        throw new ArgumentException($"The value '{text}' is not valid for '{displayName}'.");
+    }
+
+    public static TEnum ParseEnum<TEnum>(ReadOnlySpan<char> text, string displayName)
+        where TEnum : struct, Enum
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
+        if (Enum.TryParse(text, ignoreCase: true, out TEnum parsed))
+            return parsed;
+
+        throw new ArgumentException($"The value '{text}' is not valid for '{displayName}'.");
+    }
+
+    public static T[] ParseArray<T>(ReadOnlySpan<char> text, string displayName)
+        where T : ISpanParsable<T>
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
+        // Match RemoveEmptyEntries | TrimEntries and allocate only the final,
+        // caller-owned array. No per-element strings, boxing or Array.SetValue.
+        int count = 0;
+        bool inValue = false;
+        foreach (char ch in text)
+        {
+            if (ch == ',')
+                inValue = false;
+            else if (!inValue && !char.IsWhiteSpace(ch))
+            {
+                count++;
+                inValue = true;
+            }
+        }
+
+        if (count == 0)
+            return [];
+
+        T[] result = new T[count];
+        int index = 0;
+        while (!text.IsEmpty)
+        {
+            int comma = text.IndexOf(',');
+            ReadOnlySpan<char> item = (comma < 0 ? text : text[..comma]).Trim();
+            if (!item.IsEmpty)
+                result[index++] = ParseCore<T>(item, displayName);
+            if (comma < 0)
+                break;
+
+            text = text[(comma + 1)..];
+        }
+
+        return result;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static string ParseString(string text, string displayName)
     {
@@ -117,7 +199,35 @@ public static class CliBinding
     public static int ParseInt32(string text, string displayName)
     {
         ArgumentNullException.ThrowIfNull(text);
+        return ParseInt32Span(text.AsSpan(), displayName);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int ParseInt32Span(ReadOnlySpan<char> text, string displayName)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
+
+        // Up to nine decimal digits cannot overflow a signed 32-bit integer.
+        // Keep the framework parser for signs, whitespace and edge cases.
+        if ((uint)(text.Length - 1) < 9)
+        {
+            int number = text[0] - '0';
+            if ((uint)number <= 9)
+            {
+                int index = 1;
+                for (; index < text.Length; index++)
+                {
+                    int digit = text[index] - '0';
+                    if ((uint)digit > 9)
+                        break;
+
+                    number = (number * 10) + digit;
+                }
+
+                if (index == text.Length)
+                    return number;
+            }
+        }
 
         if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedInt))
             return parsedInt;
@@ -225,9 +335,9 @@ public static class CliBinding
 
         if (aliases is not null)
         {
-            foreach (string alias in aliases)
+            for (int index = 0; index < aliases.Count; index++)
             {
-                if (options.TryGetValue(alias, out value))
+                if (options.TryGetValue(aliases[index], out value))
                     return true;
             }
         }
@@ -283,9 +393,27 @@ public static class CliBinding
 
         if (targetType.IsArray)
         {
+            if (targetType == typeof(int[]))
+                return ParseArray<int>(text, displayName);
+            if (targetType == typeof(long[]))
+                return ParseArray<long>(text, displayName);
+            if (targetType == typeof(bool[]))
+                return ParseArray<bool>(text, displayName);
+            if (targetType == typeof(double[]))
+                return ParseArray<double>(text, displayName);
+            if (targetType == typeof(decimal[]))
+                return ParseArray<decimal>(text, displayName);
+            if (targetType == typeof(Guid[]))
+                return ParseArray<Guid>(text, displayName);
+            if (targetType == typeof(DateTimeOffset[]))
+                return ParseArray<DateTimeOffset>(text, displayName);
+
             Type elementType = targetType.GetElementType()
                                ?? throw new InvalidOperationException($"Array type '{targetType.FullName}' was missing an element type.");
             string[] segments = text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (targetType == typeof(string[]))
+                return segments;
+
             Array values = Array.CreateInstance(elementType, segments.Length);
             for (int index = 0; index < segments.Length; index++)
                 values.SetValue(ConvertValue(elementType, segments[index], displayName), index);
@@ -385,5 +513,3 @@ public static class CliBinding
         return left == right || (left | (char)0x20) == right;
     }
 }
-
-

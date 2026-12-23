@@ -67,9 +67,9 @@ CLI host:
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Manifold" Version="1.0.0" />
-  <PackageReference Include="Manifold.Generators" Version="1.0.0" PrivateAssets="all" />
-  <PackageReference Include="Manifold.Cli" Version="1.0.0" />
+  <PackageReference Include="Manifold" Version="1.1.0" />
+  <PackageReference Include="Manifold.Generators" Version="1.1.0" PrivateAssets="all" />
+  <PackageReference Include="Manifold.Cli" Version="1.1.0" />
 </ItemGroup>
 ```
 
@@ -77,13 +77,13 @@ MCP host:
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Manifold" Version="1.0.0" />
-  <PackageReference Include="Manifold.Generators" Version="1.0.0" PrivateAssets="all" />
-  <PackageReference Include="Manifold.Mcp" Version="1.0.0" />
+  <PackageReference Include="Manifold" Version="1.1.0" />
+  <PackageReference Include="Manifold.Generators" Version="1.1.0" PrivateAssets="all" />
+  <PackageReference Include="Manifold.Mcp" Version="1.1.0" />
 </ItemGroup>
 ```
 
-If you need both surfaces, combine the two examples.
+If you need both surfaces, combine the two examples. To enable all 1.1 optimizations, update the generator and the runtime packages you use together.
 
 ## Authoring Operations
 
@@ -253,7 +253,32 @@ if (invoker.TryInvokeFast(
 }
 ```
 
-Metadata discovery:
+### Calling a tool from UTF-8
+
+For the static `math_add` example, pass the UTF-8 bytes of the arguments object directly.
+Create the invoker and buffer once, then reuse them for sequential requests.
+
+```csharp
+using System.Buffers;
+using Manifold.Generated;
+using Manifold.Mcp;
+
+var invoker = new GeneratedMcpInvoker();
+var output = new ArrayBufferWriter<byte>(256);
+
+output.ResetWrittenCount();
+if (invoker.TryInvokeFastSyncUtf8(
+    "math_add", """{"x":2,"y":3}"""u8, null, CancellationToken.None, out var result))
+{
+    McpTextContentResponseWriter.WriteCallToolResponse(output, in result);
+    // Consume output.WrittenMemory before resetting the buffer.
+}
+```
+
+Use `TryInvokeFastUtf8` and await its result for asynchronous tools. Binding finishes before the call returns, so the input buffer can be reused during the wait. For a parsed `JsonElement`, keep using `TryInvokeFastSync` or `TryInvokeFast`.
+Use a separate output buffer for each concurrent request.
+
+### Discovering tools
 
 ```csharp
 using Manifold.Generated;
@@ -371,7 +396,11 @@ These are the standard integration surface for consumers.
 
 `Manifold` includes dedicated BenchmarkDotNet suites under `benchmarks/`.
 
-Benchmark notes and comparison tables are in [`benchmarks/README.md`](benchmarks/README.md).
+See the [before and after measurements](benchmarks/allocations.md) for per-call latency, managed allocations and reproduction steps.
+
+- Reuse the CLI application and argument array. Numeric options accept both `--days=3` and `--days 3` without a substring. For strings, `--city Tokyo` lets the operation reuse the original value.
+- For MCP, use the existing `JsonElement` or the UTF-8 entry points, and reuse an `IBufferWriter<byte>` with sufficient capacity.
+- Initialization, buffer growth, returned arrays, strings decoded from JSON, suspended calls and user code can still allocate.
 
 Comparison set:
 
@@ -385,7 +414,9 @@ Comparison set:
   - `McpToolkit`
   - `mcpdotnet`
 
-Current snapshot:
+### Earlier release comparison
+
+The following cross-library figures were collected before the allocation improvements.
 
 ![CLI benchmark chart](assets/benchmarks/cli-latency.svg)
 
@@ -455,6 +486,7 @@ tests/
 benchmarks/
   Manifold.Benchmarks
   Manifold.Mcp.Benchmarks
+  Manifold.Values.Benchmarks
 samples/
   Manifold.Samples.Operations
   Manifold.Samples.CliHost

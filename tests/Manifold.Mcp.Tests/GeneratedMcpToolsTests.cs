@@ -31,7 +31,10 @@ public sealed class GeneratedMcpToolsTests
                 static candidate => candidate.Tool!.Name,
                 StringComparer.Ordinal);
 
-        Assert.Equal(4, toolMethods.Count);
+        Assert.Equal(7, toolMethods.Count);
+        Assert.Contains(toolMethods, static candidate => candidate.Value == "vector_echo");
+        Assert.Contains(toolMethods, static candidate => candidate.Value == "typed_values");
+        Assert.Contains(toolMethods, static candidate => candidate.Value == "typed_wait");
         Assert.Contains(toolMethods, static candidate => candidate.Value == "forecast_preview");
         Assert.Contains(toolMethods, static candidate => candidate.Value == "sample_hello");
         Assert.Contains(toolMethods, static candidate => candidate.Value == "sample_class_hello_instance");

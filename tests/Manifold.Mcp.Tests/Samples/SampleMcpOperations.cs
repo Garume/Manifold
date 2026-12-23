@@ -79,6 +79,39 @@ internal static class SampleMcpOperations
     {
         return "nope";
     }
+
+    [Operation("typed.values")]
+    [McpTool("typed_values")]
+    public static long Values(
+        [Option("day")] DayOfWeek day,
+        [Option("quantity")] long quantity,
+        [Option("price")] decimal price,
+        [Option("ratio")] double ratio,
+        [Option("id")] Guid id,
+        [Option("date")] DateTimeOffset date,
+        [Option("enabled")] bool enabled,
+        [Option("count", Required = false)] int? count)
+    {
+        return enabled && id != Guid.Empty
+            ? quantity + (long)price + (long)ratio + (int)day + date.Day + (count ?? -1)
+            : 0;
+    }
+
+    [Operation("typed.wait")]
+    [McpTool("typed_wait")]
+    public static async ValueTask<int> WaitAsync(
+        [Argument(0)] int value,
+        [FromServices] TaskCompletionSource gate,
+        CancellationToken cancellationToken)
+    {
+        await gate.Task.WaitAsync(cancellationToken);
+        return value;
+    }
+
+    [Operation("vector.echo")]
+    [McpTool("vector_echo")]
+    [McpOnly]
+    public static int[] Echo([Option("values")] int[] values) => values;
 }
 
 

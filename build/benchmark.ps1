@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('all', 'cli', 'mcp')]
+    [ValidateSet('all', 'cli', 'mcp', 'values')]
     [string]$Target = 'all',
     [switch]$NoRestore,
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -18,10 +18,12 @@ try {
     $projects = switch ($Target) {
         'cli' { @('benchmarks/Manifold.Benchmarks/Manifold.Benchmarks.csproj') }
         'mcp' { @('benchmarks/Manifold.Mcp.Benchmarks/Manifold.Mcp.Benchmarks.csproj') }
+        'values' { @('benchmarks/Manifold.Values.Benchmarks/Manifold.Values.Benchmarks.csproj') }
         default {
             @(
                 'benchmarks/Manifold.Benchmarks/Manifold.Benchmarks.csproj',
-                'benchmarks/Manifold.Mcp.Benchmarks/Manifold.Mcp.Benchmarks.csproj'
+                'benchmarks/Manifold.Mcp.Benchmarks/Manifold.Mcp.Benchmarks.csproj',
+                'benchmarks/Manifold.Values.Benchmarks/Manifold.Values.Benchmarks.csproj'
             )
         }
     }

@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 
 namespace Manifold.Mcp;
@@ -39,20 +41,15 @@ public static partial class McpBinding
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool TryGetObject(JsonElement? arguments, out JsonElement value)
     {
-        if (arguments is null)
+        JsonElement element = arguments.GetValueOrDefault();
+        JsonValueKind kind = element.ValueKind;
+        if (kind is JsonValueKind.Undefined or JsonValueKind.Null)
         {
             value = default;
             return false;
         }
 
-        JsonElement element = arguments.Value;
-        if (element.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
-        {
-            value = default;
-            return false;
-        }
-
-        if (element.ValueKind is not JsonValueKind.Object)
+        if (kind != JsonValueKind.Object)
             throw new ArgumentException("MCP arguments must be a JSON object.");
 
         value = element;
@@ -176,10 +173,15 @@ public static partial class McpBinding
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
 
-        if (value.ValueKind == JsonValueKind.String &&
-            Guid.TryParse(value.GetString(), out Guid parsed))
+        if (value.ValueKind == JsonValueKind.String)
         {
-            return parsed;
+            if (value.TryGetGuid(out Guid parsed))
+                return parsed;
+
+            // Guid.TryParse also accepts braces, parentheses and compact forms.
+            Span<char> buffer = stackalloc char[128];
+            if (Guid.TryParse(GetScalarText(JsonMarshal.GetRawUtf8Value(value), buffer), out parsed))
+                return parsed;
         }
 
         throw new ArgumentException($"The value is not valid for '{displayName}'.");
@@ -204,13 +206,61 @@ public static partial class McpBinding
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
 
-        if (value.ValueKind == JsonValueKind.String &&
-            DateTimeOffset.TryParse(value.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset parsed))
+        if (value.ValueKind == JsonValueKind.String)
         {
-            return parsed;
+            ReadOnlySpan<byte> raw = JsonMarshal.GetRawUtf8Value(value);
+            if (CanReadIsoTimestamp(raw) && value.TryGetDateTimeOffset(out DateTimeOffset iso))
+                return iso;
+
+            Span<char> buffer = stackalloc char[128];
+            if (DateTimeOffset.TryParse(GetScalarText(raw, buffer), CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset parsed))
+                return parsed;
         }
 
         throw new ArgumentException($"The value is not valid for '{displayName}'.");
+    }
+
+    internal static bool CanReadIsoTimestamp(ReadOnlySpan<byte> raw)
+    {
+        // Preserve DateTimeOffset.TryParse's rounding past the seventh digit.
+        // Escaped strings require decoding before counting fractional digits.
+        int fraction = raw.IndexOf((byte)'.');
+        return (fraction < 0 || raw.Length <= fraction + 8 || !char.IsAsciiDigit((char)raw[fraction + 8])) &&
+               !raw.Contains((byte)'\\');
+    }
+
+    public static TEnum ParseEnum<TEnum>(JsonElement value, string displayName)
+        where TEnum : struct, Enum
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
+        Span<char> buffer = stackalloc char[128];
+        if (Enum.TryParse(GetScalarText(JsonMarshal.GetRawUtf8Value(value), buffer), ignoreCase: true, out TEnum parsed))
+            return parsed;
+
+        throw new ArgumentException($"The value is not valid for '{displayName}'.");
+    }
+
+    internal static ReadOnlySpan<char> GetScalarText(ReadOnlySpan<byte> raw, Span<char> buffer)
+    {
+        if (raw[0] == '"')
+        {
+            if (raw.Length - 2 > buffer.Length)
+                return JsonSerializer.Deserialize<string>(raw);
+
+            if (raw.Contains((byte)'\\'))
+            {
+                Utf8JsonReader reader = new(raw);
+                reader.Read();
+                return buffer[..reader.CopyString(buffer)];
+            }
+
+            raw = raw[1..^1];
+        }
+
+        if (raw.Length > buffer.Length)
+            return Encoding.UTF8.GetString(raw);
+
+        return buffer[..Encoding.UTF8.GetChars(raw, buffer)];
     }
 
     public static object? ConvertValue(Type targetType, JsonElement value, string displayName)
@@ -264,6 +314,15 @@ public static partial class McpBinding
 
         if (targetType == typeof(DateTimeOffset))
             return ParseDateTimeOffset(value, displayName);
+
+        if (targetType == typeof(int[]))
+            return McpUtf8Arguments.ParseNumberArray<int>(JsonMarshal.GetRawUtf8Value(value));
+        if (targetType == typeof(long[]))
+            return McpUtf8Arguments.ParseNumberArray<long>(JsonMarshal.GetRawUtf8Value(value));
+        if (targetType == typeof(double[]))
+            return McpUtf8Arguments.ParseNumberArray<double>(JsonMarshal.GetRawUtf8Value(value));
+        if (targetType == typeof(decimal[]))
+            return McpUtf8Arguments.ParseNumberArray<decimal>(JsonMarshal.GetRawUtf8Value(value));
 
         return JsonSerializer.Deserialize(value, targetType);
     }

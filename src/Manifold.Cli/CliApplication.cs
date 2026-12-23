@@ -12,15 +12,14 @@ public sealed class CliApplication
     private static readonly Task<int> SuccessExitCodeTask = Task.FromResult(CliExitCodes.Success);
     private static readonly Task<int> UsageErrorExitCodeTask = Task.FromResult(CliExitCodes.UsageError);
     private static readonly Task<int> UnavailableExitCodeTask = Task.FromResult(CliExitCodes.Unavailable);
-    private readonly IReadOnlyList<OperationDescriptor> operations;
     private readonly ICliInvoker cliInvoker;
     private readonly IFastSyncCliInvoker? fastSyncCliInvoker;
     private readonly IFastCliInvoker? fastCliInvoker;
+    private readonly IGeneratedCliInvoker? generatedInvoker;
     private readonly IServiceProvider? services;
     private readonly Stream? rawOutput;
-    private readonly JsonSerializerOptions jsonSerializerOptions;
-    private readonly CliOperationState[] visibleCliOperations;
-    private readonly FrozenDictionary<string, CliCommandCandidate[]> commandCandidatesByFirstToken;
+    private readonly JsonSerializerOptions? jsonSerializerOptions;
+    private CliState? state;
 
     public CliApplication(
         IReadOnlyList<OperationDescriptor> operations,
@@ -32,24 +31,31 @@ public sealed class CliApplication
         ArgumentNullException.ThrowIfNull(operations);
         ArgumentNullException.ThrowIfNull(cliInvoker);
 
-        this.operations = operations;
         this.cliInvoker = cliInvoker;
         fastSyncCliInvoker = cliInvoker as IFastSyncCliInvoker;
         fastCliInvoker = cliInvoker as IFastCliInvoker;
         this.services = services;
         this.rawOutput = rawOutput;
-        this.jsonSerializerOptions = jsonSerializerOptions ?? new JsonSerializerOptions(JsonSerializerDefaults.Web)
-        {
-            WriteIndented = true
-        };
-        (visibleCliOperations, commandCandidatesByFirstToken) = BuildCliState(operations);
+        this.jsonSerializerOptions = jsonSerializerOptions;
+        if (cliInvoker is IGeneratedCliInvoker generated && ReferenceEquals(operations, generated.Operations))
+            generatedInvoker = generated;
+        else
+            state = BuildCliState(operations);
+    }
+
+    private CliState State => Volatile.Read(ref state) ?? InitializeState();
+
+    private CliState InitializeState()
+    {
+        CliState created = BuildCliState(generatedInvoker!.Operations);
+        return Interlocked.CompareExchange(ref state, created, null) ?? created;
     }
 
     public string GetUsage(string executableName = "app")
     {
         StringBuilder builder = new();
         builder.AppendLine("Usage:");
-        foreach (CliOperationState operation in visibleCliOperations)
+        foreach (CliOperationState operation in State.VisibleCliOperations)
             builder.AppendLine("  " + GetOperationUsage(operation, executableName));
 
         builder.AppendLine();
@@ -97,6 +103,35 @@ public sealed class CliApplication
         TextWriter error,
         CancellationToken cancellationToken)
     {
+        if (generatedInvoker is not null && jsonSerializerOptions is null && args is string[] tokens && tokens.Length > 1)
+        {
+            ReadOnlySpan<string> command = tokens;
+            if (string.Equals(command[^1], "--json", StringComparison.OrdinalIgnoreCase))
+                command = command[..^1];
+            else if (string.Equals(command[0], "--json", StringComparison.OrdinalIgnoreCase))
+                command = command[1..];
+
+            if (command.Length < tokens.Length)
+            {
+                try
+                {
+                    if (generatedInvoker.TryInvokeFastJson(command, services, cancellationToken, out FastCliInvocationResult result))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        return WriteScalarJson(output, in result);
+                    }
+                }
+                catch (ArgumentException exception)
+                {
+                    return WriteLineAndReturnAsync(error, exception.Message, UsageErrorExitCodeTask);
+                }
+                catch (InvalidOperationException exception)
+                {
+                    return WriteLineAndReturnAsync(error, exception.Message, UnavailableExitCodeTask);
+                }
+            }
+        }
+
         ParsedArguments parsedArguments = ParseArguments(args);
         if (parsedArguments.RequestHelp && parsedArguments.CommandTokens.Count == 0)
             return WriteLineAndReturnAsync(output, GetUsage(), SuccessExitCodeTask);
@@ -167,7 +202,9 @@ public sealed class CliApplication
             if (fastSyncCliInvoker is not null &&
                 fastSyncCliInvoker.TryInvokeFastSync(commandTokens, services, cancellationToken, out FastCliInvocationResult syncInvocation))
             {
-                execution = WriteFastResult(output, syncInvocation);
+                execution = syncInvocation.Kind == FastCliInvocationKind.None
+                    ? SuccessExitCodeTask
+                    : WriteFastResult(output, in syncInvocation);
                 return true;
             }
 
@@ -194,8 +231,7 @@ public sealed class CliApplication
         }
     }
 
-    private static (CliOperationState[] VisibleCliOperations, FrozenDictionary<string, CliCommandCandidate[]> CommandCandidatesByFirstToken) BuildCliState(
-        IReadOnlyList<OperationDescriptor> operations)
+    private static CliState BuildCliState(IReadOnlyList<OperationDescriptor> operations)
     {
         List<CliOperationState> visible = [];
         Dictionary<string, List<CliCommandCandidate>> commandCandidatesByFirstToken = new(StringComparer.OrdinalIgnoreCase);
@@ -235,7 +271,7 @@ public sealed class CliApplication
             materializedCandidates[firstToken] = [.. candidates];
         }
 
-        return ([.. visible], materializedCandidates.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase));
+        return new CliState([.. visible], materializedCandidates.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase));
     }
 
     private static ParsedArguments ParseArguments(IReadOnlyList<string> args)
@@ -244,8 +280,9 @@ public sealed class CliApplication
         bool json = false;
         bool requestHelp = false;
 
-        foreach (string arg in args)
+        for (int i = 0; i < args.Count; i++)
         {
+            string arg = args[i];
             if (string.Equals(arg, "--json", StringComparison.OrdinalIgnoreCase))
             {
                 json = true;
@@ -264,16 +301,18 @@ public sealed class CliApplication
         if (flagCount == 0)
             return new ParsedArguments(args, false, false);
 
-        List<string> commandTokens = new(args.Count - flagCount);
-        foreach (string arg in args)
+        string[] commandTokens = new string[args.Count - flagCount];
+        int destination = 0;
+        for (int i = 0; i < args.Count; i++)
         {
+            string arg = args[i];
             if (string.Equals(arg, "--json", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(arg, "--help", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            commandTokens.Add(arg);
+            commandTokens[destination++] = arg;
         }
 
         return new ParsedArguments(commandTokens, json, requestHelp);
@@ -285,7 +324,7 @@ public sealed class CliApplication
         out int consumedTokens)
     {
         if (commandTokens.Count == 0 ||
-            !commandCandidatesByFirstToken.TryGetValue(commandTokens[0], out CliCommandCandidate[]? candidates))
+            !State.CommandCandidatesByFirstToken.TryGetValue(commandTokens[0], out CliCommandCandidate[]? candidates))
         {
             operation = null;
             consumedTokens = 0;
@@ -326,25 +365,26 @@ public sealed class CliApplication
         IReadOnlyList<string> remainingTokens,
         int startIndex)
     {
-        Dictionary<string, string> options = new(operation.KnownOptionNames.Count, StringComparer.OrdinalIgnoreCase);
-        List<string> arguments = [];
+        Dictionary<string, string>? options = null;
+        List<string>? arguments = null;
+        string? unknownOption = null;
         for (int index = startIndex; index < remainingTokens.Count; index++)
         {
             string current = remainingTokens[index];
             if (!current.StartsWith("--", StringComparison.Ordinal))
             {
-                arguments.Add(current);
+                (arguments ??= new List<string>(operation.ArgumentParameters.Length)).Add(current);
                 continue;
             }
 
-            string optionToken = current[2..];
-            string optionName;
+            ReadOnlySpan<char> optionToken = current.AsSpan(2);
+            ReadOnlySpan<char> optionName;
             string optionValue;
             int equalsIndex = optionToken.IndexOf('=');
             if (equalsIndex >= 0)
             {
                 optionName = optionToken[..equalsIndex];
-                optionValue = optionToken[(equalsIndex + 1)..];
+                optionValue = optionToken[(equalsIndex + 1)..].ToString();
             }
             else
             {
@@ -359,21 +399,26 @@ public sealed class CliApplication
                 optionValue = remainingTokens[index];
             }
 
-            if (string.IsNullOrWhiteSpace(optionName))
+            if (optionName.IsWhiteSpace())
                 throw new ArgumentException("Encountered an empty option name.");
 
-            options[optionName] = optionValue;
+            bool known = operation.KnownOptionNames.GetAlternateLookup<ReadOnlySpan<char>>()
+                .TryGetValue(optionName, out string? registered);
+            // Preserve the original casing when a custom ICliInvoker enumerates keys.
+            string key = known && optionName.SequenceEqual(registered) ? registered! : optionName.ToString();
+            if (!known)
+                unknownOption ??= key;
+
+            options ??= new Dictionary<string, string>(operation.KnownOptionNames.Count, StringComparer.OrdinalIgnoreCase);
+            options[key] = optionValue;
         }
 
-        foreach ((string optionName, _) in options)
-        {
-            if (!operation.KnownOptionNames.Contains(optionName))
-                throw new ArgumentException($"Unknown option '--{optionName}' for command '{operation.DisplayCommand}'.");
-        }
+        if (unknownOption is not null)
+            throw new ArgumentException($"Unknown option '--{unknownOption}' for command '{operation.DisplayCommand}'.");
 
         foreach (ParameterDescriptor parameter in operation.RequiredOptionParameters)
         {
-            if (CliBinding.TryFindOptionValue(options, GetCliParameterName(parameter), parameter.Aliases, out _))
+            if (options is not null && CliBinding.TryFindOptionValue(options, GetCliParameterName(parameter), parameter.Aliases, out _))
                 continue;
 
             throw new ArgumentException($"Missing required --{GetCliParameterName(parameter)} option.");
@@ -381,13 +426,15 @@ public sealed class CliApplication
 
         foreach (ParameterDescriptor parameter in operation.RequiredArgumentParameters)
         {
-            if (parameter.Position is not null && parameter.Position.Value < arguments.Count)
+            if (parameter.Position is not null && parameter.Position.Value < (arguments?.Count ?? 0))
                 continue;
 
             throw new ArgumentException($"Missing required argument '{GetCliParameterName(parameter)}'.");
         }
 
-        return new ParsedCommandInput(options, arguments);
+        return new ParsedCommandInput(
+            options is null ? FrozenDictionary<string, string>.Empty : options,
+            arguments is null ? Array.Empty<string>() : arguments);
     }
 
     private Task<int> WriteResultAsync(
@@ -408,7 +455,7 @@ public sealed class CliApplication
                 return WriteLineAndReturnAsync(output, Encoding.UTF8.GetString(rawJsonPayload), SuccessExitCodeTask);
             }
 
-            string jsonText = JsonSerializer.Serialize(invocationResult.Result, invocationResult.ResultType, jsonSerializerOptions);
+            string jsonText = JsonSerializer.Serialize(invocationResult.Result, invocationResult.ResultType, jsonSerializerOptions ?? JsonDefaults.Options);
             return WriteLineAndReturnAsync(output, jsonText, SuccessExitCodeTask);
         }
 
@@ -418,7 +465,19 @@ public sealed class CliApplication
         return WriteLineAndReturnAsync(output, invocationResult.Text, SuccessExitCodeTask);
     }
 
-    private static Task<int> WriteFastResult(TextWriter output, FastCliInvocationResult result)
+    private static Task<int> WriteScalarJson(TextWriter output, in FastCliInvocationResult result)
+    {
+        if (result.Kind == FastCliInvocationKind.Boolean)
+            return WriteSpanLineAndReturn(output, result.Boolean ? "true" : "false");
+
+        // JsonSerializer rejects NaN and infinities under the default options.
+        if (result.Kind == FastCliInvocationKind.RealNumber && !double.IsFinite(result.RealNumber))
+            return WriteLineAndReturnAsync(output, JsonSerializer.Serialize(result.RealNumber), SuccessExitCodeTask);
+
+        return WriteFastResult(output, in result);
+    }
+
+    private static Task<int> WriteFastResult(TextWriter output, in FastCliInvocationResult result)
     {
         return result.Kind switch
         {
@@ -579,6 +638,15 @@ public sealed class CliApplication
     private readonly record struct ParsedCommandInput(
         IReadOnlyDictionary<string, string> Options,
         IReadOnlyList<string> Arguments);
+
+    private static class JsonDefaults
+    {
+        public static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+    }
+
+    private sealed record CliState(
+        CliOperationState[] VisibleCliOperations,
+        FrozenDictionary<string, CliCommandCandidate[]> CommandCandidatesByFirstToken);
 
     private sealed class CliOperationState
     {

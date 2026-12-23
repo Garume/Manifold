@@ -67,9 +67,9 @@ CLI host の例:
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Manifold" Version="1.0.0" />
-  <PackageReference Include="Manifold.Generators" Version="1.0.0" PrivateAssets="all" />
-  <PackageReference Include="Manifold.Cli" Version="1.0.0" />
+  <PackageReference Include="Manifold" Version="1.1.0" />
+  <PackageReference Include="Manifold.Generators" Version="1.1.0" PrivateAssets="all" />
+  <PackageReference Include="Manifold.Cli" Version="1.1.0" />
 </ItemGroup>
 ```
 
@@ -77,13 +77,13 @@ MCP host の例:
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Manifold" Version="1.0.0" />
-  <PackageReference Include="Manifold.Generators" Version="1.0.0" PrivateAssets="all" />
-  <PackageReference Include="Manifold.Mcp" Version="1.0.0" />
+  <PackageReference Include="Manifold" Version="1.1.0" />
+  <PackageReference Include="Manifold.Generators" Version="1.1.0" PrivateAssets="all" />
+  <PackageReference Include="Manifold.Mcp" Version="1.1.0" />
 </ItemGroup>
 ```
 
-両方使う場合は、この 2 つを組み合わせれば十分です。
+両方使う場合は、この 2 つを組み合わせてください。1.1 の最適化をすべて有効にするには、ジェネレーターと利用中のランタイムを一緒に更新します。
 
 ## Operation の定義
 
@@ -253,7 +253,33 @@ if (invoker.TryInvokeFast(
 }
 ```
 
-metadata discovery の例です。
+### UTF-8 のままツールを呼び出す
+
+上の static メソッド版の `math_add` には、引数オブジェクトの UTF-8 バイト列をそのまま渡せます。
+連続して実行する場合は、呼び出し元で `invoker` と `output` を一度だけ作って再利用します。
+
+```csharp
+using System.Buffers;
+using Manifold.Generated;
+using Manifold.Mcp;
+
+var invoker = new GeneratedMcpInvoker();
+var output = new ArrayBufferWriter<byte>(256);
+
+output.ResetWrittenCount();
+if (invoker.TryInvokeFastSyncUtf8(
+    "math_add", """{"x":2,"y":3}"""u8, null, CancellationToken.None, out var result))
+{
+    McpTextContentResponseWriter.WriteCallToolResponse(output, in result);
+    // output.WrittenMemory を使い終わってからバッファをリセットする。
+}
+```
+
+非同期のツールには `TryInvokeFastUtf8` を使い、結果を `await` します。引数の読み取りはメソッドが戻る前に終わるため、待機中に入力バッファを再利用できます。
+すでに `JsonElement` がある場合は、従来どおり `TryInvokeFastSync` または `TryInvokeFast` を使えます。
+同時に複数のリクエストを処理する場合は、出力バッファをリクエストごとに分けてください。
+
+### ツールの一覧を取得する
 
 ```csharp
 using Manifold.Generated;
@@ -374,7 +400,11 @@ generator は `Manifold.Generated` namespace に、少なくとも以下を生�
 
 `Manifold` には `benchmarks/` 以下に BenchmarkDotNet の suite があります。
 
-比較対象と最新のスナップショットは [`benchmarks/README.md`](benchmarks/README.md) を参照してください。
+[今回の変更前後の測定結果と再現手順](benchmarks/allocations.md) に、CLI と MCP の実行時間、1 回あたりのメモリ確保量をまとめました。
+
+- CLI は `CliApplication` と引数の `string[]` を再利用します。数値は `--days=3` と `--days 3` のどちらでも部分文字列を作らずに解析できます。文字列は `--city Tokyo` のように分けると、元の文字列をそのまま渡せます。
+- MCP は既存の `JsonElement` または UTF-8 の入力を使えます。結果の書き込みには、十分な容量のある `IBufferWriter<byte>` を再利用します。
+- 初期化やバッファの拡張、結果として必要な配列、JSON から作る文字列、実際の非同期待機、ユーザー処理ではメモリを確保する場合があります。
 
 現在の比較対象:
 
@@ -388,7 +418,9 @@ generator は `Manifold.Generated` namespace に、少なくとも以下を生�
   - `McpToolkit`
   - `mcpdotnet`
 
-現在の結果:
+### 以前のリリースでの比較
+
+以下は変更前のライブラリと他の実装を比較した当時の測定値です。
 
 ![CLI benchmark chart](assets/benchmarks/cli-latency.svg)
 
@@ -458,6 +490,7 @@ tests/
 benchmarks/
   Manifold.Benchmarks
   Manifold.Mcp.Benchmarks
+  Manifold.Values.Benchmarks
 samples/
   Manifold.Samples.Operations
   Manifold.Samples.CliHost

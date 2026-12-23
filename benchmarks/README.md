@@ -2,6 +2,11 @@
 
 This directory contains BenchmarkDotNet suites for the current `Manifold` hot paths.
 
+See [allocation and latency results](allocations.md) for the comparison with commit `b5c03aa`.
+The new `Manifold.Values.Benchmarks` suite measures CLI construction, parsing, scalar JSON,
+MCP binding, calls from UTF-8 and response writing. The original cross-library snapshots
+below are retained as historical data.
+
 ## CLI benchmarks
 
 `Manifold.Benchmarks` compares:
@@ -17,7 +22,7 @@ Current scenarios:
 
 These are in-process benchmarks that focus on parser and dispatcher overhead. The sample commands write into a shared non-allocating benchmark sink so the comparison is dominated by parsing and invocation work, not by formatter, stdout, or sample-operation string creation.
 
-### Current CLI snapshot
+### Earlier CLI snapshot
 
 Environment:
 
@@ -60,7 +65,7 @@ These are still not transport benchmarks. They measure server-side work only, bu
 
 For Manifold, sync tools go through generated `TryInvokeFastSync(tool name, JsonElement args, ...)`; tools that require async completion still go through the generated `TryInvokeFast(...)` path. The roundtrip benchmarks stop at JSON response bytes in memory, so they are closer to `tools/list` and `tools/call` behavior than the local wrapper microbenchmarks, but they still exclude transport, protocol framing, and I/O.
 
-### Current MCP snapshot
+### Earlier MCP snapshot
 
 Environment:
 
@@ -104,6 +109,7 @@ From the repository root:
 ./build/benchmark.ps1
 ./build/benchmark.ps1 -Target cli
 ./build/benchmark.ps1 -Target mcp
+./build/benchmark.ps1 -Target values
 ./build/benchmark.ps1 -Target cli -- --filter *Option*
 ```
 
